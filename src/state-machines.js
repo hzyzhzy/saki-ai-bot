@@ -19,45 +19,45 @@ const 缓存 = { at: 0, dir: '', data: null }
 const 缓存有效 = 3000 // 3 秒内重复点/刷新不再重读（storyline/agent-tasks 都是 100KB+）
 
 const 读 = (dir, name) => {
-  const p = join(dir, name)
+  const p = join(dir, name);
   try {
     if (!existsSync(p)) return null
-    const st = statSync(p)
+    const st = statSync(p);
     return { json: JSON.parse(readFileSync(p, 'utf8')), mtime: st.mtimeMs, size: st.size }
   } catch {
-    return null
+    return null;
   }
 }
 
 /** 相对时间：3 分钟前 / 2 小时前 / 3 天前 */
 function 多久(ms) {
   if (!ms || !Number.isFinite(Number(ms))) return '—'
-  const d = Date.now() - Number(ms)
+  const d = Date.now() - Number(ms);
   if (d < 0) {
-    const a = -d
+    const a = -d;
     if (a < 60e3) return `${Math.round(a / 1000)} 秒后`
     if (a < 3600e3) return `${Math.round(a / 60e3)} 分钟后`
     if (a < 86400e3) return `${(a / 3600e3).toFixed(1)} 小时后`
-    return `${(a / 86400e3).toFixed(1)} 天后`
+    return `${(a / 86400e3).toFixed(1)} 天后`;
   }
   if (d < 60e3) return `${Math.max(1, Math.round(d / 1000))} 秒前`
   if (d < 3600e3) return `${Math.round(d / 60e3)} 分钟前`
   if (d < 86400e3) return `${(d / 3600e3).toFixed(1)} 小时前`
-  return `${(d / 86400e3).toFixed(1)} 天前`
+  return `${(d / 86400e3).toFixed(1)} 天前`;
 }
 
 /** 时刻：MM-DD HH:mm（本地） */
 function 时刻(ms) {
-  const n = Number(ms)
+  const n = Number(ms);
   if (!n || !Number.isFinite(n)) return '—'
   const d = new Date(n)
-  const p = (x) => String(x).padStart(2, '0')
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+  const p = (x) => String(x).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 const 截 = (s, n) => {
-  const t = String(s ?? '').replace(/\s+/g, ' ').trim()
-  return t.length > n ? t.slice(0, n) + '…' : t
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? t.slice(0, n) + '…' : t;
 }
 
 /**
@@ -73,7 +73,7 @@ const 卡 = (label, tone, badge, rows, note, wide) => ({
   note: note || '',
   // ⚠️ w=2 = 跨两列（「此刻」「今天说过的日常」那种一行放不下的）
   w: wide || 1,
-})
+});
 
 /** 群号 → 群名（从 `group-names.json` 之类拿，拿不到就显示群号） */
 function 群名表(dir) {
@@ -91,56 +91,56 @@ function 群名表(dir) {
     }
   }
   for (const f of ['group-names.json', 'names.json']) {
-    const r = 读(dir, f)
-    const j = r?.json
+    const r = 读(dir, f);
+    const j = r?.json;
     if (!j || typeof j !== 'object') continue
-    吃(j)
+    吃(j);
     if (j.groups && typeof j.groups === 'object') 吃(j.groups)
   }
-  return t
+  return t;
 }
 
 export function snapshot(dir) {
-  const now = Date.now()
+  const now = Date.now();
   if (缓存.data && 缓存.dir === dir && now - 缓存.at < 缓存有效) return 缓存.data
 
-  const names = 群名表(dir)
+  const names = 群名表(dir);
   /* ⚠️ 群名可能是 `-`（真名就是一个横杠）或者空 ⇒ 那种一律退回「群号码」更清楚（截图里那个 `-` 就是这么来的） */
   const 群 = (gid) => {
-    const n = names[gid]
-    const t2 = n == null ? '' : String(n).trim()
-    return t2 && t2 !== '-' ? t2 : `群${gid}`
+    const n = names[gid];
+    const t2 = n == null ? '' : String(n).trim();
+    return t2 && t2 !== '-' ? t2 : `群${gid}`;
   }
   /** `群200000009` 这种 source → 群名；不是群号就原样返回 */
   const 源群 = (s) => {
-    const m2 = String(s || '').match(/(\d{6,})/)
-    return m2 ? 群(m2[1]) : s || '—'
+    const m2 = String(s || '').match(/(\d{6,})/);
+    return m2 ? 群(m2[1]) : s || '—';
   }
-  const groups = []
+  const groups = [];
 
   /* ── 🌱 她此刻 / 生活（**放最前面**：这一页主要是看她"在过日子"）──────
    *   ⚠️ 这些不是"任务"，是**她这个人的状态**：在哪、在干什么、吃没吃、
    *      今天说过哪些日常、摸过谁的头、对谁好感多少、他今天几点还醒着…
    *   ⚠️ 全部只读；数据源都是 state/*.json（见每张卡后面的文件名） */
   {
-    const cards = []
+    const cards = [];
     const w = 读(dir, 'where.json')?.json ?? {}
     const m = 读(dir, 'meal.json')?.json ?? {}
     const d = 读(dir, 'diary.json')?.json ?? {}
     const bt = 读(dir, 'battery-life.json')?.json ?? {}
-    const lsent = 读(dir, 'life-sent.json')
+    const lsent = 读(dir, 'life-sent.json');
     const lfGroup = 读(dir, 'life.json')?.json?.byGroup ?? {}
     const ticG = 读(dir, 'tic.json')?.json?.groups ?? {}
     const afGroup = 读(dir, 'affinity.json')?.json?.byGroup ?? {}
     const rhythm = 读(dir, 'owner-rhythm.json')?.json?.days ?? {}
     const bday = 读(dir, 'birthday-life.json')?.json ?? {}
-    const smem = 读(dir, 'short-memory.json')?.json?.items ?? []
+    const smem = 读(dir, 'short-memory.json')?.json?.items ?? [];
 
     /* ① 此刻（她在哪、在干什么）—— 这一页的主角
      *   ⚠️ 这**不是实时定位**：`where.js` 只在这句话被判定"说了位置"时才更新，
      *      她没提就停在上一次。`until` 过了 = 该结束了但她还没说新的，必须如实标出来。 */
     {
-      const 过期 = !!(w.until && w.until < Date.now())
+      const 过期 = !!(w.until && w.until < Date.now());
       cards.push(
         卡(
           '此刻的她',
@@ -157,14 +157,14 @@ export function snapshot(dir) {
           '',
           2,
         ),
-      )
+      );
     }
 
     /* ② 睡眠 / 精神（作息状态机；作息是**模型每天定的**，不是写死的） */
     {
-      const s = sleepMode.snapshot()
-      const tone = s.kind === 'awake' ? 'ok' : s.kind === 'sleepy' ? 'warn' : s.kind === 'tired' ? 'warn' : s.kind === 'just-woke' ? 'live' : 'err'
-      const 赖床 = s.realWake && s.realWake !== s.wakeAt ? `（疲劳高，赖到 ${s.realWake}）` : ''
+      const s = sleepMode.snapshot();
+      const tone = s.kind === 'awake' ? 'ok' : s.kind === 'sleepy' ? 'warn' : s.kind === 'tired' ? 'warn' : s.kind === 'just-woke' ? 'live' : 'err';
+      const 赖床 = s.realWake && s.realWake !== s.wakeAt ? `（疲劳高，赖到 ${s.realWake}）` : '';
       cards.push(
         卡(
           '睡眠 / 精神',
@@ -179,7 +179,7 @@ export function snapshot(dir) {
             ['疲劳', `${s.fatigue}/100${s.fatigue >= 50 ? '（第二天会赖床/没精神）' : ''}`],
           ],
         ),
-      )
+      );
     }
 
     /* ② 吃饭
@@ -188,12 +188,12 @@ export function snapshot(dir) {
      *      关键词抠不全，存原话最保险。所以这里**显示原话**，但要说清"这是她的原话"；
      *      原话里压根没提吃的 ⇒ 直接标出来，别让人以为页面漏了。 */
     {
-      const st = String(m.status || 'none')
+      const st = String(m.status || 'none');
       const 饭中文 = { done: '吃过了', eating: '正在吃', none: '还没吃' }
-      const 原话 = 截(m.what, 60)
+      const 原话 = 截(m.what, 60);
       // 食物词表：只用来判断"这句话里到底有没有提吃的"，不要求覆盖全
       const 食物 = /(面|饭|粉|粥|包|饺|饼|菜|肉|汤|锅|蛋|鱼|鸡|牛|羊|虾|蟹|果|瓜|奶|茶|咖啡|薯|堡|沙|寿司|烧烤|火锅|外卖|食堂|零食|泡面|米线|馄饨|馒头|面包|蛋糕|巧克力|可乐|雪碧|奶茶|关东煮|便利店)/
-      const 提了 = 食物.test(原话)
+      const 提了 = 食物.test(原话);
       cards.push(
         卡(
           '吃饭',
@@ -207,13 +207,13 @@ export function snapshot(dir) {
             ['在哪说的', m.source ? 源群(m.source) : '—'],
           ],
         ),
-      )
+      );
     }
 
     /* ③ 日记 */
     {
-      const 今天 = new Date().toISOString().slice(0, 10)
-      const 写了 = d.lastDate === 今天 && d.wrote
+      const 今天 = new Date().toISOString().slice(0, 10);
+      const 写了 = d.lastDate === 今天 && d.wrote;
       cards.push(
         卡('日记', 写了 ? 'ok' : 'idle', 写了 ? `今天写了 ${d.chars || 0} 字` : '今天还没写', [
           ['最后一天', d.lastDate || '—'],
@@ -221,7 +221,7 @@ export function snapshot(dir) {
           ['字数', d.chars ? `${d.chars} 字` : '—'],
           ['时间', d.at ? 多久(Date.parse(d.at)) : '—'],
         ]),
-      )
+      );
     }
 
     /* ④ 「身体」电量
@@ -231,9 +231,9 @@ export function snapshot(dir) {
      *      ⇒ 这张卡留着，但把原因写在卡里，别再让人以为是她没电了。 */
     {
       const 电中文 = { charging: '在充电', low: '电量低', ok: '正常', unknown: '协议端不给' }
-      const 陈旧 = !!(bt.at && Date.now() - bt.at > 86400e3)
+      const 陈旧 = !!(bt.at && Date.now() - bt.at > 86400e3);
       /* ⚠️ 陈旧就别再显示"在充电"了 —— 那是 24 天前的旧值，看着像她此刻在充电，纯误导 */
-      const 显示 = 陈旧 ? '读不到（旧数据）' : 电中文[bt.level] || bt.level || '—'
+      const 显示 = 陈旧 ? '读不到（旧数据）' : 电中文[bt.level] || bt.level || '—';
       cards.push(
         卡(
           '电量',
@@ -246,16 +246,16 @@ export function snapshot(dir) {
             ['为什么一直读不到', 'SnowLuma 的 get_status 不返回电量，采集在跑但拿不到值'],
           ],
         ),
-      )
+      );
     }
 
     /* ⑤ 今天说过的日常（原文，最有生活感的一张） */
     {
       const sent = lsent?.json && typeof lsent.json === 'object' ? lsent.json : {}
-      const 日期 = Object.keys(sent).sort()
-      const 最新 = 日期[日期.length - 1]
+      const 日期 = Object.keys(sent).sort();
+      const 最新 = 日期[日期.length - 1];
       const 列表 = (最新 && Array.isArray(sent[最新]) ? sent[最新] : []).slice(-9).reverse()
-      const rows = 列表.map((x) => ['·', 截(x, 58)])
+      const rows = 列表.map((x) => ['·', 截(x, 58)]);
       cards.push(
         卡(
           `今天说过的日常（${最新 || '—'}）`,
@@ -265,25 +265,25 @@ export function snapshot(dir) {
           '',
           2,
         ),
-      )
+      );
     }
 
     /* ⑥ 日常事件排期（每群今天发了几条 / 下次什么时候） */
     {
-      const rows = []
+      const rows = [];
       for (const [gid, v] of Object.entries(lfGroup)) {
         if (!v) continue
-        rows.push([群(gid), `今天 ${v.fired ?? 0}/${v.target ?? 0} 条 · 下次 ${v.nextAt ? 时刻(v.nextAt) : '—'}`])
+        rows.push([群(gid), `今天 ${v.fired ?? 0}/${v.target ?? 0} 条 · 下次 ${v.nextAt ? 时刻(v.nextAt) : '—'}`]);
       }
-      cards.push(卡('日常事件排期', rows.length ? 'ok' : 'idle', `${rows.length} 个群`, rows.slice(0, 8), rows.length > 8 ? `还有 ${rows.length - 8} 个群` : ''))
+      cards.push(卡('日常事件排期', rows.length ? 'ok' : 'idle', `${rows.length} 个群`, rows.slice(0, 8), rows.length > 8 ? `还有 ${rows.length - 8} 个群` : ''));
     }
 
     /* ⑦ 小动作（她习惯性的身体动作，比如摸头） */
     {
       const rows = Object.entries(ticG)
         .map(([gid, arr]) => [群(gid), `${(arr || []).length} 次`])
-        .sort((a, b) => parseInt(b[1]) - parseInt(a[1]))
-      cards.push(卡('小动作', rows.length ? 'ok' : 'idle', `${rows.length} 个群`, rows.slice(0, 6)))
+        .sort((a, b) => parseInt(b[1]) - parseInt(a[1]));
+      cards.push(卡('小动作', rows.length ? 'ok' : 'idle', `${rows.length} 个群`, rows.slice(0, 6)));
     }
 
     /* ⑧ 好感度（每群最亲近的几个人）
@@ -300,29 +300,29 @@ export function snapshot(dir) {
         for (const [uid, v] of Object.entries(nn)) {
           if (typeof v === 'string' && v.trim()) m[uid] = m[uid] || { nick: v.trim() }
         }
-        return m
+        return m;
       })()
       const 人名 = (uid, gid) => {
-        const p = 人表[String(uid)]
+        const p = 人表[String(uid)];
         if (p) {
-          const card = p.cards?.[String(gid)]
+          const card = p.cards?.[String(gid)];
           if (card) return card
           if (p.nick) return p.nick
         }
-        return `QQ${uid}`
+        return `QQ${uid}`;
       }
-      const 结局 = (e) => (e === 'good' ? '💗' : e === 'bad' ? '💔' : '')
-      const rows = []
+      const 结局 = (e) => (e === 'good' ? '💗' : e === 'bad' ? '💔' : '');
+      const rows = [];
       for (const [gid, v] of Object.entries(afGroup)) {
         const users = (v && v.users) || {}
         const top = Object.entries(users)
           .sort((a, b) => (b[1]?.v ?? 0) - (a[1]?.v ?? 0))
-          .slice(0, 3)
+          .slice(0, 3);
         if (!top.length) continue
         rows.push([
           群(gid),
           top.map(([uid, x]) => `${人名(uid, gid)} ${x?.v ?? 0}${结局(x?.ending)}`).join('　'),
-        ])
+        ]);
       }
       cards.push(
         卡(
@@ -333,14 +333,14 @@ export function snapshot(dir) {
           (rows.length > 8 ? `还有 ${rows.length - 8} 个群　` : '') + '💗 = 好结局　💔 = 坏结局　数字是累计好感分',
           2,
         ),
-      )
+      );
     }
 
     /* ⑨ 他的作息（今天几点还醒着、说了多少句） */
     {
-      const days = Object.keys(rhythm).sort()
-      const 今天 = days[days.length - 1]
-      const cur = 今天 ? rhythm[今天] : null
+      const days = Object.keys(rhythm).sort();
+      const 今天 = days[days.length - 1];
+      const cur = 今天 ? rhythm[今天] : null;
       cards.push(
         卡(
           '他今天的作息',
@@ -354,7 +354,7 @@ export function snapshot(dir) {
               ]
             : [['状态', '今天还没说过话']],
         ),
-      )
+      );
     }
 
     /* ⑩ 生日 / 48h 新鲜事 */
@@ -363,26 +363,26 @@ export function snapshot(dir) {
       if (n) cards.push(卡('生日', 'ok', `${n} 次`, Object.entries(bday).map(([k, v]) => [k.replace('|', ' · '), `${v} 次`])))
     }
     if (smem.length) {
-      const rows = smem.slice(-3).reverse().map((x) => [`${x.kind === 'qq' ? '💬' : '📌'} ${多久(Date.parse(x.at))}`, 截(x.text, 52)])
-      cards.push(卡('48 小时内的新鲜事', 'ok', `${smem.length} 条`, rows, '', 2))
+      const rows = smem.slice(-3).reverse().map((x) => [`${x.kind === 'qq' ? '💬' : '📌'} ${多久(Date.parse(x.at))}`, 截(x.text, 52)]);
+      cards.push(卡('48 小时内的新鲜事', 'ok', `${smem.length} 条`, rows, '', 2));
     }
 
-    groups.push({ id: 'life', title: '🌱 她此刻 / 生活', hint: '在哪 · 在干什么 · 吃没吃 · 今天说过哪些日常 · 对谁好感', cards })
+    groups.push({ id: 'life', title: '🌱 她此刻 / 生活', hint: '在哪 · 在干什么 · 吃没吃 · 今天说过哪些日常 · 对谁好感', cards });
   }
 
   /* ── 🎭 剧情 ───────────────────────────────────────── */
   {
-    const q = 读(dir, 'quest.json')
-    const sh = 读(dir, 'quest-shared.json')
-    const cards = []
+    const q = 读(dir, 'quest.json');
+    const sh = 读(dir, 'quest-shared.json');
+    const cards = [];
     const byGroup = q?.json?.byGroup ?? {}
     const shared = sh?.json?.byGroup ?? {}
     for (const [gid, g] of Object.entries(byGroup)) {
       if (!g || (!g.current && !(g.recent || []).length)) continue
-      const cur = g.current
+      const cur = g.current;
       if (cur) {
-        const done = (cur.stages || []).length
-        const plan = cur.plannedStages || done || 0
+        const done = (cur.stages || []).length;
+        const plan = cur.plannedStages || done || 0;
         cards.push(
           卡(
             群(gid),
@@ -397,33 +397,33 @@ export function snapshot(dir) {
             ],
             '',
           ),
-        )
+        );
       } else {
-        const last = (g.recent || [])[0]
+        const last = (g.recent || [])[0];
         cards.push(
           卡(群(gid), 'idle', '无进行中', [
             ['上一场', `${last?.topicLabel || last?.topic || '—'}（${last?.stages?.length ?? 0} 段）`],
             ['结束于', 时刻(last?.stages?.length ? last.stages[last.stages.length - 1].at : last?.startedAt)],
           ]),
-        )
+        );
       }
     }
-    const y = 读(dir, 'quest-yield.json')
-    const yRows = []
+    const y = 读(dir, 'quest-yield.json');
+    const yRows = [];
     for (const [gid, v] of Object.entries(y?.json ?? {})) {
       if (v && typeof v === 'object' && v.until) yRows.push([群(gid), `让位到 ${时刻(v.until)}`])
     }
     if (yRows.length) cards.push(卡('剧情让位', 'warn', `${yRows.length} 个群`, yRows))
     if (!cards.length) cards.push(卡('剧情', 'idle', '没有正在进行的戏', [['状态', '全部空闲']]))
-    groups.push({ id: 'quest', title: '🎭 剧情', hint: '每群一场，谁在推进、写到第几段', cards })
+    groups.push({ id: 'quest', title: '🎭 剧情', hint: '每群一场，谁在推进、写到第几段', cards });
   }
 
   /* ── 💼 工作模式（对外接单）───────────────────────── */
   {
-    const pw = 读(dir, 'private-work.json')
+    const pw = 读(dir, 'private-work.json');
     const j = pw?.json ?? {}
-    const cards = []
-    const friends = j.friends && typeof j.friends === 'object' ? Object.keys(j.friends).length : 0
+    const cards = [];
+    const friends = j.friends && typeof j.friends === 'object' ? Object.keys(j.friends).length : 0;
     cards.push(
       卡(
         j.running ? 卡名(j.running) : '私聊接单',
@@ -437,20 +437,20 @@ export function snapshot(dir) {
           ['状态文件', pw ? `${多久(pw.mtime)}更新` : '没有'],
         ],
       ),
-    )
-    groups.push({ id: 'work', title: '💼 工作模式', hint: '对外接单那条线（客户 / 阶段 / 交付）', cards })
+    );
+    groups.push({ id: 'work', title: '💼 工作模式', hint: '对外接单那条线（客户 / 阶段 / 交付）', cards });
   }
 
   /* ── 🤖 派活（DSH）────────────────────────────────── */
   {
-    const a = 读(dir, 'agent.json')
-    const t = 读(dir, 'agent-tasks.json')
+    const a = 读(dir, 'agent.json');
+    const t = 读(dir, 'agent-tasks.json');
     const j = a?.json ?? {}
-    const tasks = t?.json?.tasks ?? []
+    const tasks = t?.json?.tasks ?? [];
     /* ⚠️ 真实状态只有三种：done / asking（等回话）/ failed —— 没有 running */
     const stat = { asking: 0, done: 0, failed: 0, other: 0 }
     for (const x of tasks) {
-      const s = String(x?.status ?? '')
+      const s = String(x?.status ?? '');
       if (s === 'asking') stat.asking += 1
       else if (s === 'done') stat.done += 1
       else if (s === 'failed' || s === 'error') stat.failed += 1
@@ -469,7 +469,7 @@ export function snapshot(dir) {
           ['任务总数', `${tasks.length}（等回话 ${stat.asking} / 成 ${stat.done} / 败 ${stat.failed}）`],
         ],
       ),
-    ]
+    ];
     const recent = tasks
       .slice(-5)
       .reverse()
@@ -477,17 +477,17 @@ export function snapshot(dir) {
         `${x?.status === 'done' ? '✅' : x?.status === 'failed' ? '❌' : '⏳'} ${群(x?.gid)}`,
         截(x?.task, 34),
         x?.endedAt || x?.startedAt ? 多久(x?.endedAt || x?.startedAt) : '',
-      ])
+      ]);
     if (recent.length) cards.push(卡('最近 5 单', 'ok', '', recent))
-    groups.push({ id: 'agent', title: '🤖 派活', hint: '交给我那边电脑干的活（排队 / 在跑 / 结果）', cards })
+    groups.push({ id: 'agent', title: '🤖 派活', hint: '交给我那边电脑干的活（排队 / 在跑 / 结果）', cards });
   }
 
   /* ── ⏰ 提醒 + 定时任务 ───────────────────────────── */
   {
-    const r = 读(dir, 'remind.json')
-    const items = r?.json?.items ?? []
+    const r = 读(dir, 'remind.json');
+    const items = r?.json?.items ?? [];
     /* ⚠️ 判据：已发过的有 `sentAt` ⇒ 不算待发；watch 类看 `until`（过了就作废） */
-    const nowMs = Date.now()
+    const nowMs = Date.now();
     const 待发 = items
       .filter((x) => x && !x.sentAt && !(x.until && x.until < nowMs))
       .sort((a, b) => (a.at || 0) - (b.at || 0))
@@ -495,7 +495,7 @@ export function snapshot(dir) {
       `${x.kind === 'watch' ? '👀' : x.at > Date.now() ? '⏰' : '❗'} ${多久(x.at)}`,
       截(x.what, 30),
       x.mention ? '@他' : '',
-    ])
+    ]);
     groups.push({
       id: 'remind',
       title: '⏰ 提醒 / 定时',
@@ -503,15 +503,15 @@ export function snapshot(dir) {
       cards: [
         卡('待触发', 待发.length ? (待发.some((x) => x.at < Date.now()) ? 'warn' : 'ok') : 'idle', `${待发.length} 条`, rows),
       ],
-    })
+    });
   }
 
   /* ── 📮 交付（产物）──────────────────────────────── */
   {
-    const s = 读(dir, 'sent-arts.json')
-    const p = 读(dir, 'pending-arts.json')
-    const sn = (s?.json?.items ?? []).length
-    const pn = (p?.json?.items ?? []).length
+    const s = 读(dir, 'sent-arts.json');
+    const p = 读(dir, 'pending-arts.json');
+    const sn = (s?.json?.items ?? []).length;
+    const pn = (p?.json?.items ?? []).length;
     groups.push({
       id: 'arts',
       title: '📮 交付',
@@ -523,18 +523,18 @@ export function snapshot(dir) {
           ['最近一次发送', s ? 多久(s.mtime) : '—'],
         ]),
       ],
-    })
+    });
   }
 
   /* ── 📺 B 站 ──────────────────────────────────────── */
   {
-    const pr = 读(dir, 'bili-proactive.json')
-    const pb = 读(dir, 'bili-publish.json')
-    const sh = 读(dir, 'bili-share.json')
-    const cards = []
+    const pr = 读(dir, 'bili-proactive.json');
+    const pb = 读(dir, 'bili-publish.json');
+    const sh = 读(dir, 'bili-share.json');
+    const cards = [];
     {
       const j = pr?.json ?? {}
-      const blocked = j.blockedUntil && j.blockedUntil > Date.now()
+      const blocked = j.blockedUntil && j.blockedUntil > Date.now();
       cards.push(
         卡(
           '主动评论',
@@ -547,11 +547,11 @@ export function snapshot(dir) {
             ['原因', blocked ? 截(j.blockedReason, 40) : '—'],
           ],
         ),
-      )
+      );
     }
     {
       const j = pb?.json ?? {}
-      const doneDays = j.done && typeof j.done === 'object' ? Object.keys(j.done).length : 0
+      const doneDays = j.done && typeof j.done === 'object' ? Object.keys(j.done).length : 0;
       cards.push(
         卡(
           '自动投稿',
@@ -564,7 +564,7 @@ export function snapshot(dir) {
             ['下次计划', j.publishAt ? 时刻(j.publishAt) : '—'],
           ],
         ),
-      )
+      );
     }
     if (sh) {
       const j = sh.json ?? {}
@@ -573,16 +573,16 @@ export function snapshot(dir) {
           ['今天', `${j.day || '—'} · ${j.count ?? 0} 条`],
           ['最近', (j.recent || []).length ? 多久(j.recent[j.recent.length - 1]?.at) : '—'],
         ]),
-      )
+      );
     }
-    groups.push({ id: 'bili', title: '📺 B 站', hint: '主动评论 / 自动投稿 / 分享', cards })
+    groups.push({ id: 'bili', title: '📺 B 站', hint: '主动评论 / 自动投稿 / 分享', cards });
   }
 
   /* ── 🌐 QQ 空间 ───────────────────────────────────── */
   {
-    const c = 读(dir, 'qzone-count.json')
-    const p = 读(dir, 'qzone-posts.json')
-    const posts = p?.json?.posts ?? []
+    const c = 读(dir, 'qzone-count.json');
+    const p = 读(dir, 'qzone-posts.json');
+    const posts = p?.json?.posts ?? [];
     const j = c?.json ?? {}
     groups.push({
       id: 'qzone',
@@ -596,56 +596,56 @@ export function snapshot(dir) {
           ['最新一条', posts.length ? 截(posts[0]?.content, 46) : '—'],
         ]),
       ],
-    })
+    });
   }
 
   /* ── 🧠 记忆 / 观察 ───────────────────────────────── */
   {
-    const cards = []
+    const cards = [];
     {
-      const s = 读(dir, 'storyline.json')
+      const s = 读(dir, 'storyline.json');
       const gs = s?.json?.groups ?? {}
-      const rows = []
+      const rows = [];
       for (const [gid, v] of Object.entries(gs)) {
-        const es = v?.entries ?? []
+        const es = v?.entries ?? [];
         if (!es.length) continue
-        const last = es[es.length - 1]
-        rows.push([群(gid), `${es.length} 条 · 最新 ${多久(last?.at)}`])
+        const last = es[es.length - 1];
+        rows.push([群(gid), `${es.length} 条 · 最新 ${多久(last?.at)}`]);
       }
-      cards.push(卡('故事线', rows.length ? 'ok' : 'idle', `${rows.length} 个群`, rows.slice(0, 8), rows.length > 8 ? `还有 ${rows.length - 8} 个群` : ''))
+      cards.push(卡('故事线', rows.length ? 'ok' : 'idle', `${rows.length} 个群`, rows.slice(0, 8), rows.length > 8 ? `还有 ${rows.length - 8} 个群` : ''));
     }
     {
-      const o = 读(dir, 'observe.json')
-      const op = 读(dir, 'observe-pending.json')
+      const o = 读(dir, 'observe.json');
+      const op = 读(dir, 'observe-pending.json');
       const j = o?.json ?? {}
-      const pend = op?.json && typeof op.json === 'object' ? Object.keys(op.json).length : 0
+      const pend = op?.json && typeof op.json === 'object' ? Object.keys(op.json).length : 0;
       cards.push(
         卡('群观察', 'idle', pend ? `${pend} 个群待总结` : '没有待办', [
           ['上次分群总结', j.lastGroupAt ? 多久(j.lastGroupAt) : '—'],
           ['上次压缩', j.lastCompressAt ? 多久(j.lastCompressAt) : '—'],
           ['待总结', `${pend}`],
         ]),
-      )
+      );
     }
-    groups.push({ id: 'memory', title: '🧠 记忆 / 观察', hint: '日常事件 / 故事线 / 新鲜事 / 群观察', cards })
+    groups.push({ id: 'memory', title: '🧠 记忆 / 观察', hint: '日常事件 / 故事线 / 新鲜事 / 群观察', cards });
   }
 
   /* ── 🏃 运行态 ───────────────────────────────────── */
   {
-    const lock = 读(dir, 'bot.lock')
-    const h = 读(dir, 'handled.json')
-    const mem = 读(dir, 'meme-sync.json')
-    const s = 读(dir, 'spend.json')
-    const b = 读(dir, 'balance.json')
+    const lock = 读(dir, 'bot.lock');
+    const h = 读(dir, 'handled.json');
+    const mem = 读(dir, 'meme-sync.json');
+    const s = 读(dir, 'spend.json');
+    const b = 读(dir, 'balance.json');
     const j = lock?.json ?? {}
     const 活着 = j.pid ? (() => {
       try {
-        process.kill(Number(j.pid), 0)
-        return true
+        process.kill(Number(j.pid), 0);
+        return true;
       } catch {
-        return false
+        return false;
       }
-    })() : false
+    })() : false;
     const cards = [
       卡(
         '机器人进程',
@@ -664,17 +664,17 @@ export function snapshot(dir) {
         ['上次', mem?.json?.lastAt || '—'],
         ['进程', mem?.json?.pid ?? '—'],
       ]),
-    ]
-    groups.push({ id: 'runtime', title: '🏃 运行态', hint: '进程 / 已处理 / 后台任务', cards })
+    ];
+    groups.push({ id: 'runtime', title: '🏃 运行态', hint: '进程 / 已处理 / 后台任务', cards });
 
     /* ── 💰 账 ── */
     const days = s?.json?.days ?? {}
     const keys = Object.keys(days).sort().slice(-3).reverse()
     const rows = keys.map((d) => {
       const v = days[d] || {}
-      const cost = Number(v.cost ?? v.spend ?? 0)
-      return [d, `¥${cost.toFixed(3)}`]
-    })
+      const cost = Number(v.cost ?? v.spend ?? 0);
+      return [d, `¥${cost.toFixed(3)}`];
+    });
     groups.push({
       id: 'money',
       title: '💰 账',
@@ -691,19 +691,19 @@ export function snapshot(dir) {
           ],
         ),
       ],
-    })
+    });
   }
 
   const data = { at: now, dir, groups: groups.filter((g) => (g.cards || []).length) }
-  缓存.at = now
-  缓存.dir = dir
-  缓存.data = data
-  return data
+  缓存.at = now;
+  缓存.dir = dir;
+  缓存.data = data;
+  return data;
 }
 
 /** 私聊接单进程里 `running` 可能是对象，取一个可读的名字 */
 function 卡名(x) {
   if (typeof x === 'string') return x.slice(0, 20)
   if (x && typeof x === 'object') return String(x.stage || x.name || '进行中').slice(0, 20)
-  return '私聊接单'
+  return '私聊接单';
 }

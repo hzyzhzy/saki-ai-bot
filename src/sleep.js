@@ -23,19 +23,19 @@ import { join, basename } from 'node:path'
 import { ROOT, config, CONFIG_FILE, stateDir } from './config.js'
 import { log } from './log.js'
 
-const STATE_DIR = join(stateDir())
+const STATE_DIR = join(stateDir());
 
 function stateFile() {
-  const explicit = process.env.QQBOT_SLEEP_FILE
+  const explicit = process.env.QQBOT_SLEEP_FILE;
   if (explicit) return join(ROOT, explicit)
-  const cfgName = basename(CONFIG_FILE ?? '')
+  const cfgName = basename(CONFIG_FILE ?? '');
   if (/test/i.test(cfgName)) {
-    return join(STATE_DIR, `__test-${cfgName.replace(/\.ya?ml$/i, '')}-sleep.json`)
+    return join(STATE_DIR, `__test-${cfgName.replace(/\.ya?ml$/i, '')}-sleep.json`);
   }
-  return join(STATE_DIR, 'sleep.json')
+  return join(STATE_DIR, 'sleep.json');
 }
 
-const STATE_FILE = stateFile()
+const STATE_FILE = stateFile();
 
 /** 兜底作息（模型还没生成过 / 生成失败时用） */
 const 默认 = { bedtime: '01:30', wakeAt: '08:30' }
@@ -53,18 +53,18 @@ let state = {
 
 /** `'1:30'` / `'01:30'` → `'01:30'`；认不出就退回默认 */
 function 归一时刻(v, def) {
-  const m = String(v ?? '').trim().match(/^(\d{1,2})[:：](\d{2})$/)
+  const m = String(v ?? '').trim().match(/^(\d{1,2})[:：](\d{2})$/);
   if (!m) return def
-  const h = Number(m[1])
-  const mm = Number(m[2])
+  const h = Number(m[1]);
+  const mm = Number(m[2]);
   if (!Number.isFinite(h) || !Number.isFinite(mm) || h > 23 || mm > 59) return def
-  return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
+  return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
 }
 
 export function reload() {
   try {
     if (!existsSync(STATE_FILE)) return
-    const j = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
+    const j = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
     state = {
       day: String(j?.day ?? ''),
       bedtime: 归一时刻(j?.bedtime, 默认.bedtime),
@@ -76,54 +76,54 @@ export function reload() {
       lastTickAt: Number(j?.lastTickAt) || 0,
     }
   } catch (e) {
-    log.debug(`[作息] 读取失败（用默认作息）：${e.message}`)
+    log.debug(`[作息] 读取失败（用默认作息）：${e.message}`);
   }
 }
 
 function save() {
   try {
-    mkdirSync(STATE_DIR, { recursive: true })
-    const tmp = `${STATE_FILE}.tmp`
-    writeFileSync(tmp, JSON.stringify(state), 'utf8')
-    renameSync(tmp, STATE_FILE)
+    mkdirSync(STATE_DIR, { recursive: true });
+    const tmp = `${STATE_FILE}.tmp`;
+    writeFileSync(tmp, JSON.stringify(state), 'utf8');
+    renameSync(tmp, STATE_FILE);
   } catch (e) {
-    log.debug(`[作息] 写盘失败：${e.message}`)
+    log.debug(`[作息] 写盘失败：${e.message}`);
   }
 }
 
 const 到分 = (hhmm) => {
-  const [h, m] = String(hhmm || '').split(':').map(Number)
-  return (Number(h) || 0) * 60 + (Number(m) || 0)
+  const [h, m] = String(hhmm || '').split(':').map(Number);
+  return (Number(h) || 0) * 60 + (Number(m) || 0);
 }
 const 分钟数 = (d = new Date()) => d.getHours() * 60 + d.getMinutes()
 const hhmm = (d = new Date()) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 const 今天 = (d = new Date()) =>
-  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
 /** 疲劳高就赖床：起床时间往后推（最多 40 分钟） */
 function 实际起床() {
-  const base = 到分(state.wakeAt)
-  const 推 = state.fatigue >= 80 ? 40 : state.fatigue >= 50 ? 20 : 0
-  const m = (base + 推) % 1440
-  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+  const base = 到分(state.wakeAt);
+  const 推 = state.fatigue >= 80 ? 40 : state.fatigue >= 50 ? 20 : 0;
+  const m = (base + 推) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 }
 
 /** 现在是不是睡觉时段（跨午夜：bedtime ~ 实际起床） */
 function 在睡时段(d = new Date()) {
-  const sb = 到分(state.bedtime)
-  const wk = 到分(实际起床())
-  const m = 分钟数(d)
+  const sb = 到分(state.bedtime);
+  const wk = 到分(实际起床());
+  const m = 分钟数(d);
   if (sb === wk) return false
-  return sb > wk ? m >= sb || m < wk : m >= sb && m < wk
+  return sb > wk ? m >= sb || m < wk : m >= sb && m < wk;
 }
 
 /** 睡前那段（准备睡了但还没到 bedtime） */
 function 困了时段(d = new Date()) {
-  const sb = 到分(state.bedtime)
-  const from = (sb - 60 + 1440) % 1440
-  const m = 分钟数(d)
+  const sb = 到分(state.bedtime);
+  const from = (sb - 60 + 1440) % 1440;
+  const m = 分钟数(d);
   if (from < sb) return m >= from && m < sb
-  return m >= from || m < sb
+  return m >= from || m < sb;
 }
 
 /**
@@ -131,8 +131,8 @@ function 困了时段(d = new Date()) {
  * @returns {{kind:'asleep'|'woken'|'just-woke'|'sleepy'|'tired'|'awake', label:string, hhmm:string}}
  */
 export function now() {
-  const d = new Date()
-  const t = d.getTime()
+  const d = new Date();
+  const t = d.getTime();
   /* ⚠️ 2026-11-30 加：**熬夜本身就是累的** —— 原来疲劳只在"被吵醒"时涨，
    *   结果熬到凌晨三点疲劳还是 0 ✗。现在过了 bedtime 还没睡就按时间涨
    *   （每分钟 +0.4，一小时约 +24）；用 lastTickAt 结算，重复调用不会重复加 ✓ */
@@ -141,31 +141,31 @@ export function now() {
     /* ⚠️ 熬夜起点：**过了 0 点还没睡就算熬夜**（凌晨熬夜最伤）；
      *   其余时间从她自己的犯困点起算。原来只认 bedtime，
      *   结果 01:23（她 02:48 才犯困）疲劳还是 0，用户当场指出 ✗ */
-    const 现在分 = 分钟数(d)
-    const 起点 = 现在分 < 6 * 60 ? 0 : 到分(state.bedtime)
+    const 现在分 = 分钟数(d);
+    const 起点 = 现在分 < 6 * 60 ? 0 : 到分(state.bedtime);
     const 过了睡点 = 现在分 > 起点
     if (过了睡点 && !在睡时段(d)) {
-      const 加 = dtMin * 0.4
+      const 加 = dtMin * 0.4;
       if (加 > 0.05) {
-        state.fatigue = Math.min(100, state.fatigue + 加)
-        state.lastTickAt = t
-        save()
+        state.fatigue = Math.min(100, state.fatigue + 加);
+        state.lastTickAt = t;
+        save();
       }
     } else {
-      state.lastTickAt = t
+      state.lastTickAt = t;
     }
   } else if (!state.lastTickAt) {
-    state.lastTickAt = t
+    state.lastTickAt = t;
   }
 
   // ① 睡着中 —— 被叫醒就记一笔（30 分钟内算同一次）
   if (在睡时段(d)) {
     if (!state.lastPokeAt || t - state.lastPokeAt > 30 * 60000) {
-      state.lastPokeAt = t
-      state.wokeCount += 1
-      state.fatigue = Math.min(100, state.fatigue + 15)
-      save()
-      log.info(`[作息] ${hhmm(d)} 她在睡，被叫醒（今晚第 ${state.wokeCount} 次，疲劳 ${state.fatigue}）`)
+      state.lastPokeAt = t;
+      state.wokeCount += 1;
+      state.fatigue = Math.min(100, state.fatigue + 15);
+      save();
+      log.info(`[作息] ${hhmm(d)} 她在睡，被叫醒（今晚第 ${state.wokeCount} 次，疲劳 ${state.fatigue}）`);
     }
     return {
       kind: 'woken',
@@ -181,8 +181,8 @@ export function now() {
 
   // ③ 刚起床（起床点之后 40 分钟内；疲劳高会更钝）
   {
-    const wk = 到分(实际起床())
-    const m = 分钟数(d)
+    const wk = 到分(实际起床());
+    const m = 分钟数(d);
     if (m >= wk && m < wk + 40) {
       return { kind: 'just-woke', label: state.fatigue >= 50 ? '刚醒·没睡够' : '刚醒', hhmm: hhmm(d) }
     }
@@ -191,9 +191,9 @@ export function now() {
   // ④ 准备睡了 —— ⚠️ 分两档：『开始犯困』(前 3 小时~前 1 小时) 和『困了』(前 1 小时内)
   if (困了时段(d)) return { kind: 'sleepy', label: '困了', hhmm: hhmm(d) }
   {
-    const sb = 到分(state.bedtime)
-    const m = 分钟数(d)
-    const 还差 = (sb - m + 1440) % 1440
+    const sb = 到分(state.bedtime);
+    const m = 分钟数(d);
+    const 还差 = (sb - m + 1440) % 1440;
     if (还差 > 60 && 还差 <= 180) return { kind: 'slightly-sleepy', label: '开始犯困', hhmm: hhmm(d) }
   }
 
@@ -207,7 +207,7 @@ export function now() {
  * 拼进提示词的那一段。⚠️ 正常醒着 ⇒ 返回**空串**。
  */
 export function text() {
-  const s = now()
+  const s = now();
   if (s.kind === 'awake') return ''
 
   if (s.kind === 'woken') {
@@ -221,7 +221,7 @@ export function text() {
       '  · 他要是真有急事，你**照样会管**，只是语气钝、短、懒得铺垫',
       '  · 不用主动说「我被吵醒了」—— 表现成语气，别当台词报出来',
       '',
-    ].join('\n')
+    ].join('\n');
   }
 
   if (s.kind === 'just-woke') {
@@ -230,10 +230,10 @@ export function text() {
       '# 【你刚醒，还没完全清醒】',
       `- 现在是 **${s.hhmm}**，你 ${state.wakeAt} 前后醒的：说话还带着刚醒的钝感，句子短一些，`,
       '  对细节反应慢半拍（可能听漏、可能答得不全）；不用刻意表演，别写成抒情。',
-    ]
+    ];
     if (state.fatigue >= 50) rows.push('  · 而且昨晚没睡好（被吵醒过），今天整个人是钝的、容易走神。')
-    rows.push('')
-    return rows.join('\n')
+    rows.push('');
+    return rows.join('\n');
   }
 
   if (s.kind === 'slightly-sleepy') {
@@ -243,7 +243,7 @@ export function text() {
       `- 现在是 **${s.hhmm}**，天不早了，困意上来了但还能撑：回话会短一点、
       顺着聊还行，主动开新话题的劲头不大；不用说出来，表现成语气就行。`,
       '',
-    ].join('\n')
+    ].join('\n');
   }
 
   if (s.kind === 'sleepy') {
@@ -253,7 +253,7 @@ export function text() {
       `- 现在是 **${s.hhmm}**，你 ${state.bedtime} 上下开始犯困了：话变短、开始收尾，`,
       '  不太想展开新话题（他非要说也能接，但不会主动聊长的）；别每句都提困。',
       '',
-    ].join('\n')
+    ].join('\n');
   }
 
   return [
@@ -262,12 +262,12 @@ export function text() {
     `- 昨晚被吵醒过 ${state.wokeCount} 次，人是钝的：话比平时少一些、反应慢半拍，`,
     '  不用主动解释原因，也别一直喊累 —— 就是**没力气多说**。',
     '',
-  ].join('\n')
+  ].join('\n');
 }
 
 /* ── 让模型定今天的作息 ─────────────────────────── */
 
-let planning = false
+let planning = false;
 
 /**
  * 让模型定「今晚几点睡 / 明早几点起」（每天一次）。
@@ -281,23 +281,23 @@ let planning = false
 export async function plan({ todayText = '', personaHint = '' } = {}) {
   if (planning) return false
   if (config.sleep?.aiPlan === false) return false
-  const d = new Date()
-  const m = 分钟数(d)
+  const d = new Date();
+  const m = 分钟数(d);
   // 只在傍晚（18:00）之后到凌晨 04:00 之间定"今晚" —— 白天定没意义
   if (!(m >= 18 * 60 || m <= 4 * 60)) return false
-  const 目标日 = 今天(d)
+  const 目标日 = 今天(d);
   if (state.day === 目标日) return false
 
-  planning = true
+  planning = true;
   try {
-    const { phrase } = await import('./llm.js')
+    const { phrase } = await import('./llm.js');
     /* ⚠️ 必须把**星期几 / 明天要不要上课**喂进去 —— 第一版没喂，模型张嘴就是
      *   「反正明天上午没事」，而那天明天明明是周一有课 ✗（用户当场指出：
      *   「为什么每天没事？明天不是星期一吗」） */
-    const 周名 = ['日', '一', '二', '三', '四', '五', '六']
-    const 明 = new Date(d.getTime() + 86400e3)
-    const 明天周 = 周名[明.getDay()]
-    const 明天上课 = 明.getDay() >= 1 && 明.getDay() <= 5
+    const 周名 = ['日', '一', '二', '三', '四', '五', '六'];
+    const 明 = new Date(d.getTime() + 86400e3);
+    const 明天周 = 周名[明.getDay()];
+    const 明天上课 = 明.getDay() >= 1 && 明.getDay() <= 5;
     const sys = [
       '你在**估**一个角色今晚的困意。只输出一个 JSON，不要解释、不要代码块。',
       '格式：{"bedtime":"HH:MM","wakeAt":"HH:MM","reason":"一句话"}',
@@ -310,7 +310,7 @@ export async function plan({ todayText = '', personaHint = '' } = {}) {
       '- 明天要上课 ⇒ 别熬太晚，原因里要体现明天有课',
       '- **别每天都一样**，真人每天不一样（差半小时到一小时很正常）',
       '- reason 写的是**今天怎么弄成这样的**（一句话，她自己的口气，不是说明文）',
-    ].join('\n')
+    ].join('\n');
     const user = [
       personaHint ? `你是谁：${personaHint}` : '',
       `现在是 ${hhmm(d)}，今天是星期${周名[d.getDay()]}。`,
@@ -321,35 +321,35 @@ export async function plan({ todayText = '', personaHint = '' } = {}) {
       '定今晚几点睡、明早几点起。',
     ]
       .filter(Boolean)
-      .join('\n')
+      .join('\n');
 
-    const raw = await phrase({ system: sys, user, maxTokens: 200, timeoutMs: 20000 })
-    const m2 = String(raw || '').match(/\{[\s\S]*\}/)
+    const raw = await phrase({ system: sys, user, maxTokens: 200, timeoutMs: 20000 });
+    const m2 = String(raw || '').match(/\{[\s\S]*\}/);
     if (!m2) {
-      log.warn(`[作息] 模型没给出能认的 JSON：${String(raw || '').slice(0, 120)}`)
-      return false
+      log.warn(`[作息] 模型没给出能认的 JSON：${String(raw || '').slice(0, 120)}`);
+      return false;
     }
-    let o
+    let o;
     try {
-      o = JSON.parse(m2[0])
+      o = JSON.parse(m2[0]);
     } catch {
-      log.warn(`[作息] JSON 解析失败：${m2[0].slice(0, 120)}`)
-      return false
+      log.warn(`[作息] JSON 解析失败：${m2[0].slice(0, 120)}`);
+      return false;
     }
     /* ⚠️ 再补一道抖动：模型就算偏要写 02:40 / 09:00，也要打散成 02:37 / 09:14 —— 
      *   「没有人会准点起床睡觉」是用户明确说的 ✓ */
     const 抖动 = (hhmm, maxMin = 20) => {
-      const base = 到分(hhmm)
-      const dd = Math.floor(Math.random() * (maxMin * 2 + 1)) - maxMin
-      const m3 = (base + dd + 1440) % 1440
-      return `${String(Math.floor(m3 / 60)).padStart(2, '0')}:${String(m3 % 60).padStart(2, '0')}`
+      const base = 到分(hhmm);
+      const dd = Math.floor(Math.random() * (maxMin * 2 + 1)) - maxMin;
+      const m3 = (base + dd + 1440) % 1440;
+      return `${String(Math.floor(m3 / 60)).padStart(2, '0')}:${String(m3 % 60).padStart(2, '0')}`;
     }
-    const bedtime = 抖动(归一时刻(o.bedtime, 默认.bedtime))
-    const wakeAt = 抖动(归一时刻(o.wakeAt, 默认.wakeAt))
-    const 睡多久 = (到分(wakeAt) - 到分(bedtime) + 1440) % 1440
+    const bedtime = 抖动(归一时刻(o.bedtime, 默认.bedtime));
+    const wakeAt = 抖动(归一时刻(o.wakeAt, 默认.wakeAt));
+    const 睡多久 = (到分(wakeAt) - 到分(bedtime) + 1440) % 1440;
     if (睡多久 < 240 || 睡多久 > 660) {
-      log.warn(`[作息] 模型给的作息不合理（睡 ${Math.round(睡多久 / 60)} 小时）⇒ 用默认`)
-      return false
+      log.warn(`[作息] 模型给的作息不合理（睡 ${Math.round(睡多久 / 60)} 小时）⇒ 用默认`);
+      return false;
     }
     state = {
       ...state,
@@ -360,23 +360,23 @@ export async function plan({ todayText = '', personaHint = '' } = {}) {
       wokeCount: 0, // 新的一天，昨夜被吵醒次数清零（疲劳只回落一部分，睡一觉才消）
       fatigue: Math.max(0, state.fatigue - 40),
     }
-    save()
-    log.info(`[作息] 今天估的：${bedtime} 开始犯困 / 大概 ${wakeAt} 醒` + (state.reason ? `（${state.reason}）` : ''))
-    return true
+    save();
+    log.info(`[作息] 今天估的：${bedtime} 开始犯困 / 大概 ${wakeAt} 醒` + (state.reason ? `（${state.reason}）` : ''));
+    return true;
   } catch (e) {
-    log.debug(`[作息] 让模型定作息失败（用默认）：${e.message}`)
-    return false
+    log.debug(`[作息] 让模型定作息失败（用默认）：${e.message}`);
+    return false;
   } finally {
-    planning = false
+    planning = false;
   }
 }
 
 /** 她在睡的时候有人说话 ⇒ 记一次被吵醒（`now()` 里也会自动记，这里给外部显式调） */
 export function poked(by = '') {
-  const s = now()
+  const s = now();
   if (s.kind !== 'woken') return false
-  log.info(`[作息] 被吵醒${by ? `（${by}）` : ''}`)
-  return true
+  log.info(`[作息] 被吵醒${by ? `（${by}）` : ''}`);
+  return true;
 }
 
 /**
@@ -384,16 +384,16 @@ export function poked(by = '') {
  * ⚠️ 只对**早上**时段生效（起床、赶车这些跟睡眠直接相关），别让全天都变倒霉。
  */
 export function branchBias() {
-  const f = state.fatigue
+  const f = state.fatigue;
   if (f >= 80) return { 大凶: 4, 凶: 3 }
   if (f >= 50) return { 凶: 2.5, 大凶: 1.5 }
   if (f >= 25) return { 凶: 1.4 }
-  return null
+  return null;
 }
 
 /** 今天是不是真的可能迟到（没睡好 / 赖床）—— 给日志和界面用 */
 export function isLateRisk() {
-  return state.fatigue >= 50 || 实际起床() !== state.wakeAt
+  return state.fatigue >= 50 || 实际起床() !== state.wakeAt;
 }
 
 /**
@@ -402,7 +402,7 @@ export function isLateRisk() {
  */
 export function brief() {
   try {
-    const s = now()
+    const s = now();
     if (s.kind === 'awake') return ''
     /* ⚠️ 说明文案里**别再重复状态名**（label 已经是「开始犯困」了，说明再写一遍就成
      *   「开始犯困（01:45）—— 开始犯困，话不多」）⇒ 这里只说"该怎么说话" ✓ */
@@ -413,9 +413,9 @@ export function brief() {
       'slightly-sleepy': '话不多，不太主动开新话题',
       tired: '话少，没力气多说',
     }
-    return `${s.label}（${s.hhmm}）—— ${说明[s.kind] || ''}`
+    return `${s.label}（${s.hhmm}）—— ${说明[s.kind] || ''}`;
   } catch {
-    return ''
+    return '';
   }
 }
 /** 给界面看的时段 */
@@ -452,4 +452,4 @@ export function __reset(st = {}) {
   }
 }
 
-reload()
+reload();
