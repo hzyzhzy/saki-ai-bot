@@ -156,9 +156,27 @@ export function add(r = {}) {
   const now = Number(r.now) || Date.now();
   const at = Number(r.at) || 0;
   const what = String(r.what ?? '').trim();
-  if (!at || !what) return { ok: false, reason: '时间或内容缺一个' };
-  if (at <= now) return { ok: false, reason: '那个时间已经过了' };
-  if (at - now > maxAheadMs()) return { ok: false, reason: '时间太远了（超过 7 天）' };
+  /* ⚠️⚠️ 2026-11-27 加 `trigger: 'appear'`（用户：「如果是等某个人出现或者醒来这种，
+   *   提醒时机是那个人在这条消息后**首次在群里冒头**（无论哪个群，但必须是主动接话级别的群）
+   *   之后就出来提醒他，然后应该自动判定为需要 @ 那个人」）——
+   *   这类任务**没有时间点**，靠"那个人说话"触发 ⇒ `at` 留空是合法的；
+   *   但必须有**确定的 uid**（认不出人就不记，让她先去问清楚是谁）✓ */
+  const trigger = String(r.trigger ?? '').trim() === 'appear' ? 'appear' : 'time';
+  const watchFor =
+    trigger === 'appear'
+      ? {
+          uid: String(r?.watchFor?.uid ?? '').trim(),
+          name: String(r?.watchFor?.name ?? '').trim(),
+        }
+      : null;
+  if (!what) return { ok: false, reason: '没说提醒什么事' };
+  if (trigger === 'appear') {
+    if (!watchFor.uid) return { ok: false, reason: '要等的那个人没认出 QQ 号（先去问清楚是谁）' };
+  } else {
+    if (!at) return { ok: false, reason: '时间或内容缺一个' };
+    if (at <= now) return { ok: false, reason: '那个时间已经过了' };
+    if (at - now > maxAheadMs()) return { ok: false, reason: '时间太远了（超过 7 天）' };
+  }
 
   /* ⚠️⚠️⚠️ 2026-11-25 加 `kind`（用户：「bot 还可以自己设定定时任务」）——
    *   · `remind`：到点发一句固定的话（原来那套）
@@ -193,7 +211,10 @@ export function add(r = {}) {
    *   · 新任务时间超过 until ⇒ 直接拒（"这次观测只到 X"）⇒ 24 小时到了自然停 ✓
    *   · 目标提前完成 ⇒ 她自己不排了（那是她的判断，代码不管）✓
    */
+  /* ⚠️ 2026-11-27：appear 任务没有时间点，给一个 7 天的作废期限（复用 until） */
+  const appearNoTime = trigger === 'appear';
   let until = Number(r.until) || 0;
+  if (appearNoTime && !until) until = now + 7 * 24 * 3600 * 1000;
   if (!until) {
     try {
       const same = st.items
@@ -220,6 +241,9 @@ export function add(r = {}) {
     what: what.slice(0, 200),
     /* ⚠️ 2026-11-25：任务类型 + 她自己的两个判断（到点要不要 @、没完成要不要接着排） */
     kind,
+    /* ⚠️ 2026-11-27：靠「某个人冒头」触发的那类（见 add() 开头 trigger 的注释） */
+    trigger,
+    watchFor,
     mention: r.mention !== false,
     again: r.again !== false,
     until,
@@ -506,8 +530,10 @@ export function amend(id, patch = {}, now = Date.now()) {
     const w = String(patch.what).trim();
     if (w) it.what = w.slice(0, 200);
   }
-  if (patch.targets !== undefined) {
-    const seen = new Set(it.targets.map((t) => t.uid || t.name));
+  /* ⚠️ 2026-11-27 加（界面「定时任务」页要用）：改成"到点要不要 @ 他 / 没完成要不要接着排" */
+  if (patch.mention !== undefined) it.mention = patch.mention !== false;
+  if (patch.again !== undefined) it.again = patch.again !== false;
+  if (patch.targets !== undefined) {    const seen = new Set(it.targets.map((t) => t.uid || t.name));
     for (const t of Array.isArray(patch.targets) ? patch.targets : []) {
       const key = String(t?.uid ?? '') || String(t?.name ?? '');
       if (!key || seen.has(key)) continue;
@@ -520,9 +546,21 @@ export function amend(id, patch = {}, now = Date.now()) {
   return { ok: true, item: it };
 }
 
+/**
+ * ⚠️ 2026-11-27 加（用户截图：「为什么这么多？实际上都是空的吧」）——
+ * 界面上那些「已发」是**历史记录**（最多留最近 20 条），堆着看像一堆空任务。
+ * 给他一个"清掉历史"的出口 —— **只删发过的**，还没发的一条不动 ✓
+ */
+export function clearSent() {
+  const before = st.items.length;
+  st.items = st.items.filter((x) => !x.sentAt);
+  const removed = before - st.items.length;
+  if (removed) save();
+  return removed;
+}
+
 /** 取消一条（「不用提醒了」）。真的删掉，不是标记 —— 他不需要它再出现在任何地方。 */
-export function cancel(id) {
-  const n = st.items.length;
+export function cancel(id) {  const n = st.items.length;
   st.items = st.items.filter((x) => x.id !== Number(id));
   if (st.items.length === n) return false;
   save();
@@ -549,9 +587,23 @@ export function cancel(id) {
 export function hint(groupId = '', now = Date.now()) {
   const g = String(groupId ?? '');
   const live = st.items
-    .filter((x) => !x.sentAt && x.at > now && String(x.groupId) === g)
-    .sort((a, b) => a.at - b.at)
-    .slice(0, 3);
+    /* ⚠️⚠️ 2026-11-27 修（用户：「定时任务的内容要进上下文，问 bot 的话需要知道，
+     *   比如问你等下要提醒谁」）——
+     *   原来条件是 `x.at > now`，可"等某个人冒头"那类**没有 at（=0）**
+     *   ⇒ 永远进不了上下文 ⇒ 她答不上"你在等谁" ✗
+     *   ⇒ 等人任务按"还没发过"就算挂着的 ✓ */
+    .filter(
+      (x) =>
+        !x.sentAt &&
+        String(x.groupId) === g &&
+        (String(x.trigger ?? '') === 'appear' || x.at > now),
+    )
+    .sort((a, b) => {
+      const A = String(a.trigger ?? '') === 'appear' ? 0 : a.at;
+      const B = String(b.trigger ?? '') === 'appear' ? 0 : b.at;
+      return A - B;
+    })
+    .slice(0, 5);
   if (!live.length) return '';
   const fmt = (t) => {
     const d = new Date(t);
@@ -561,19 +613,50 @@ export function hint(groupId = '', now = Date.now()) {
   };
   return [
     '## ⏰ 你**还记着**这些提醒（就在这个会话里，还没到点）',
-    ...live.map(
-      (x) =>
-        `· ${fmt(x.at)} 提醒他「${x.what}」` +
-        `${x.targets.length ? `（还要一并提醒 ${x.targets.map((t) => t.name || t.uid).join('、')}）` : ''}`,
-    ),
-    '⚠️ 这些是你**答应过、还没到点**的 —— 有人问起你要说得出来（「我四点得喊他」）。',
+    ...live.map((x) => {
+      const who = String(x?.watchFor?.name ?? '').trim();
+      const head =
+        String(x.trigger ?? '') === 'appear'
+          ? `· 等 **${who || '那个人'}** 下次在群里说话，就提醒他「${x.what}」（到时候 @ 他）`
+          : `· ${fmt(x.at)} 提醒他「${x.what}」`;
+      const extra = Array.isArray(x.targets) && x.targets.length
+        ? `（还要一并提醒 ${x.targets.map((t) => t.name || t.uid).join('、')}）`
+        : '';
+      return head + extra;
+    }),
+    '⚠️ 这些是你**答应过、还没到点**的 —— 有人问起你要说得出来（「我四点得喊他」「我在等爱音上线」）。',
     '🚫 别主动催、别提前提醒、别当成已经发生的事，也别编没定过的提醒。',
   ].join('\n');
 }
 
 /** 到点、还没发过的（按时间正序） */
 export function due(now = Date.now()) {
-  return st.items.filter((x) => !x.sentAt && x.at <= now).sort((a, b) => a.at - b.at);
+  return st.items
+    .filter((x) => !x.sentAt && String(x.trigger ?? '') !== 'appear' && x.at <= now)
+    .sort((a, b) => a.at - b.at);
+}
+
+/**
+ * ⚠️⚠️ 2026-11-27 加：**"等某个人冒头"那类任务，这个人说话了** —— 返回该出的提醒。
+ *
+ * 用户定：等某个人出现 / 醒来这种，时机不是某个时间点，而是**那个人在这条消息之后
+ * 第一次在群里冒头**（哪个群都行，但必须是**主动接话级别**的群 —— 由调用方按
+ * `allowGroups` 判断），到那一刻就提醒他，并且**自动 @ 他**。
+ *
+ * ⚠️ 只按 uid 认人（名字会改、会重名）；调用方拿到之后**自己标记已发**。
+ */
+export function dueAppear(uid, now = Date.now()) {
+  const id = String(uid ?? '').trim();
+  if (!id) return [];
+  return st.items
+    .filter(
+      (x) =>
+        !x.sentAt &&
+        String(x.trigger ?? '') === 'appear' &&
+        String(x?.watchFor?.uid ?? '') === id &&
+        (!x.until || Number(x.until) > now),
+    )
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 }
 
 /**
@@ -596,7 +679,13 @@ export function due(now = Date.now()) {
  */
 export function stale(before = Date.now()) {
   return st.items
-    .filter((x) => !x.sentAt && Number(x.at) > 0 && Number(x.at) <= before)
+    .filter(
+      (x) =>
+        !x.sentAt &&
+        String(x.trigger ?? '') !== 'appear' &&
+        Number(x.at) > 0 &&
+        Number(x.at) <= before,
+    )
     .sort((a, b) => a.at - b.at);
 }
 
@@ -616,6 +705,45 @@ export function markSent(id, at = Date.now()) {
 /** 谁挂着的（给管理界面 / 排查用） */
 export function pending(now = Date.now()) {
   return st.items.filter((x) => !x.sentAt).sort((a, b) => a.at - b.at);
+}
+
+/**
+ * ⚠️ 2026-11-27 加（用户：「加一个定时任务页面，所有定时任务和参数都显示在那个页面，
+ *   并且可以手动修改和删除，放在功能组」）——
+ * 界面上要看到**全部**任务：还没发的（按时间排）+ 已经发过的（最近 20 条，按发出时间倒序）。
+ * ⚠️ 只给界面够用的字段，`history` 这种长数组不带（那是给她看进展用的，界面不需要）。
+ */
+export function listAll() {
+  return st.items
+    .map((x) => ({
+      id: x.id,
+      at: Number(x.at) || 0,
+      trigger: String(x.trigger ?? 'time'),
+      watchFor: x.watchFor && x.watchFor.uid
+        ? { uid: String(x.watchFor.uid), name: String(x.watchFor.name ?? '') }
+        : null,
+      what: String(x.what ?? ''),
+      kind: String(x.kind ?? 'remind'),
+      mention: x.mention !== false,
+      again: x.again !== false,
+      until: Number(x.until) || 0,
+      by: String(x.by ?? ''),
+      byName: String(x.byName ?? ''),
+      targets: Array.isArray(x.targets) ? x.targets : [],
+      groupId: String(x.groupId ?? ''),
+      createdAt: Number(x.createdAt) || 0,
+      sentAt: Number(x.sentAt) || 0,
+    }))
+    .sort((a, b) => {
+      // 待发的在前（按触发时间升序），已发的在后（按发出时间倒序）
+      const A = a.sentAt ? 1 : 0;
+      const B = b.sentAt ? 1 : 0;
+      if (A !== B) return A - B;
+      if (A === 1) return b.sentAt - a.sentAt;
+      const ta = a.trigger === 'appear' ? a.createdAt : a.at;
+      const tb = b.trigger === 'appear' ? b.createdAt : b.at;
+      return ta - tb;
+    });
 }
 
 export function status(now = Date.now()) {

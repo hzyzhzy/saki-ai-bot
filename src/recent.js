@@ -613,7 +613,7 @@ export function rememberBot(event, text, messageId = '') {
      *    ② **另加一条不看上游的窄判据** `isEchoReceipt()` —— 因为 `sendChatLike` 那条路
      *       **伪造的 event** 里 `user_id` 往往是她自己 ⇒ 两条都不成立 ⇒ 判据形同虚设 ✗
      *
-     *    实证（`state/recent.json`，群 1131801543）：
+     *    实证（`state/recent.json`，群 200000010）：
      *      18:29:21 uid=__self__「行，那我等你（」← 从回执抄出来的镜像句，进上下文了
      *      ⇒ 下一轮她又读到，继续"等你"，两个号一路互相接 ✗✗
      *
@@ -696,16 +696,12 @@ function humanWhen(t, now = Date.now()) {
   };
   const days = Math.round((dayStart(now) - dayStart(t)) / 86400000);
   const dayTag = days <= 0 ? '' : days === 1 ? '昨天 ' : days === 2 ? '前天 ' : `${days} 天前 `;
-  const ago = Math.max(0, now - t);
-  const rel =
-    ago < 60000
-      ? '刚刚'
-      : ago < 3600000
-        ? `${Math.round(ago / 60000)} 分钟前`
-        : ago < 86400000
-          ? `${Math.round(ago / 3600000)} 小时前`
-          : `${Math.round(ago / 86400000)} 天前`;
-  return `${dayTag}${hhmm}（${rel}）`;
+  /* ⚠️⚠️ 2026-11-27 改（用户：「不可能QQ消息平均字数会到100字每条」）——
+   *   原来每条前缀是 `昵称(QQ号)（12:56（10 分钟前））`，光前缀就 30+ 字，
+   *   而正文常常只有十来个字 ⇒ 50 条能塞 2648 字，**实际内容只有六七百字** ✗
+   *   ⇒ 时间只留 `HH:MM`（跨天带"昨天/前天"）；"几分钟前"这种相对时间
+   *     每轮都在变、还占字数，去掉（真要判断远近，看 `最近群里在聊什么` 的顺序就行）✓ */
+  return `${dayTag}${hhmm}`;
 }
 
 /**
@@ -812,6 +808,74 @@ export function recentItems(groupId, n = 8) {
  *      · 她**刚跟它说过话**（她 @ 了它 / 它回她）⇒ 那是她自己挑起的对话，**要接**；
  *      · 她**没说话、它自己在那儿演剧情** ⇒ **不接**（接了就变成两边互相接剧情台词）。
  */
+/* ⚠️⚠️⚠️ 2026-11-28 加：**跨场景最近消息**（用户点名的设计）——
+ *
+ *   用户原话：「要同步的话可以只同步固定字数的消息，在私聊就把在群里的我和她回复我的消息
+ *   拼进最近聊天历史，在群聊则相反，但是要标注这是群聊或者私聊，
+ *   要不然容易和当前聊天的历史弄混」。
+ *
+ *   为什么单独做这一层：（`owner-recent` 那条是"大事"，6 小时攒一次，来不及解决
+ *   「他刚在群里说了句、转头私聊问我」这种即时断层）。
+ *
+ *   · 在**私聊** ⇒ 取**所有群**里「他说的 + 她回的」最近几轮
+ *   · 在**群聊** ⇒ 取**私聊**里「他说的 + 她回的」最近几轮
+ *   · 字数固定上限（默认 800 字），超了从最旧的开始丢
+ *   · ⚠️ **必须带来源标注**：不标她就当成"你俩刚聊天说的"，会把两边混成一段对话 ✗
+ *   · ⚠️ 只收**他和她**（别人的话不跨场景搬，那属于群聊该管的事）
+ */
+export function crossSceneText(event, { maxChars = 800, ownerQQ = '' } = {}) {
+  try {
+    if (!config.context?.enable) return '';
+    const isDm = String(event?.message_type ?? '') === 'private';
+    const who = String(ownerQQ || config.ownerQQ || '');
+    const cap = Math.max(200, Number(maxChars) || 800);
+    const rows = [];
+    const push = (m, tag) => {
+      const tx = String(m?.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!tx) return;
+      /* ⚠️ 纯占位符不收（`[图片]` / `[表情包]` / `（发了张图）` 这类）——
+       *   它们占 800 字的额度、却一个字的有效信息都没有 ✗ */
+      if (/^[\[（(【][^\[\]（）()【】]{0,12}[\])）】]$/.test(tx)) return;
+      if (/^（[^（）]{0,12}）$/.test(tx) && /图|表情|语音|视频|文件/.test(tx)) return;
+      const own = !!m.self;
+      // 只收「他说的」和「她自己说的」
+      if (!own && (!who || String(m.userId ?? '') !== who)) return;
+      rows.push({ t: Number(m.time) || 0, tag, own, tx });
+    };
+    if (isDm) {
+      // 私聊 ⇒ 翻所有群桶
+      for (const [key, arr] of store) {
+        if (/^dm:/.test(String(key))) continue;
+        const gid = String(key);
+        for (const m of arr ?? []) push(m, `群${gid.slice(-4)}`);
+      }
+    } else {
+      // 群聊 ⇒ 翻私聊桶（这里只认主人那个）
+      if (who) {
+        for (const m of store.get(`dm:${who}`) ?? []) push(m, '私聊');
+      }
+    }
+    if (!rows.length) return '';
+    rows.sort((a, b) => a.t - b.t);
+    // 从最新往回累加，装不下就停（保证"最近的"一定在）
+    const picked = [];
+    let used = 0;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const line = `${rows[i].tag}｜${rows[i].own ? '你' : '他'}：${rows[i].tx}`;
+      if (used + line.length > cap) break;
+      used += line.length + 1;
+      picked.unshift(line);
+    }
+    if (!picked.length) return '';
+    const head = isDm
+      ? '【⚠️ 下面这些是**刚才在群里**说的，**不是这个私聊里**的 —— 别当成你俩刚聊的】'
+      : '【⚠️ 下面这些是**刚才在私聊里**说的，**不是这个群里**的 —— 别当成群里刚聊的】';
+    return `\n${head}\n${picked.join('\n')}\n`;
+  } catch {
+    return '';
+  }
+}
+
 export function lastSelfAt(groupId) {
   const list = store.get(String(groupId)) ?? [];
   for (let i = list.length - 1; i >= 0; i--) {
@@ -842,10 +906,74 @@ export function contextText(groupId, excludeText = '', excludeIds = [], opts = {
         1,
         Number(isDm ? (config.context?.dm?.maxMessages ?? 40) : (config.context?.maxMessages ?? 15)),
       );
-  const list = stored.slice(-want);
+
+  /* ⚠️⚠️ 2026-11-27 加（用户：「最好分段固定变化，例如攒够多少再删多少旧的，
+   *   不会一直破坏缓存率」）——
+   *
+   *   原来是 `stored.slice(-want)`（滑窗：每来一条新消息整段左移一格）+ 外层再按字数截尾
+   *   ⇒ 提示词里这段历史**每轮逐字全变** ⇒ 尾部永远缓存不上、每轮重算整段 ✗
+   *   （云端把历史开到 5 万字之后，这一笔尤其贵。）
+   *
+   *   改成**按时间桶对齐**（默认 10 分钟一桶，`context.bucketMs` 可调）：
+   *   · 同一条消息的桶号由**它自己的时间戳**算出来 ⇒ **已经定了的桶，内容永远不变** ✔
+   *   · 新消息只追加进"当前桶"，桶满了自然固定
+   *   · 只有"整桶加上去会超字数上限"时才丢掉**最旧的一整个桶**（一次删一段，
+   *     而不是每轮挪一格）⇒ 稳定期里历史段逐字不变、缓存一直命中 ✓
+   *
+   *   ⚠️ 调用方明确给了 `opts.limit`（说话判定那条路只要几百字的气味）⇒ 仍走老的滑窗，
+   *      它不在乎缓存，而且桶可能比 limit 大得多 ✗
+   */
+  let list;
+  if (Number.isFinite(Number(opts.limit))) {
+    list = stored.slice(-want);
+  } else {
+    const BUCKET_MS = Math.max(60000, Number(config.context?.bucketMs) || 10 * 60 * 1000);
+    const charCap =
+      Number(opts.maxChars) > 0
+        ? Number(opts.maxChars)
+        : Number(isDm ? (config.context?.dm?.maxChars ?? 3000) : (config.context?.maxChars ?? 1200));
+    // 按时间桶分组（key 只由时间戳决定，锚点固定）
+    const buckets = [];
+    for (const m of stored) {
+      const k = Math.floor((Number(m.time) || 0) / BUCKET_MS);
+      const last = buckets[buckets.length - 1];
+      if (!last || last.key !== k) buckets.push({ key: k, msgs: [m] });
+      else last.msgs.push(m);
+    }
+    // 从最新桶往前收；超字数 / 超条数就**丢掉整桶**（边界始终对齐）
+    const picked = [];
+    let usedChars = 0;
+    let usedMsgs = 0;
+    for (let i = buckets.length - 1; i >= 0; i -= 1) {
+      const b = buckets[i];
+      const bChars = b.msgs.reduce((n, m) => n + String(m.text ?? '').length, 0);
+      if (picked.length && usedChars + bChars > charCap) break;
+      if (picked.length && usedMsgs + b.msgs.length > want) break;
+      picked.unshift(b);
+      usedChars += bChars;
+      usedMsgs += b.msgs.length;
+      if (usedChars >= charCap || usedMsgs >= want) break;
+    }
+    list = picked.flatMap((b) => b.msgs);
+  }
 
   const now = Date.now();
   const lines = [];
+  /* ⚠️ 2026-11-27：同一段里**同名不同人**的才需要带 QQ 号（见下面 lines.push 那里） */
+  {
+    const byName = new Map();
+    for (const m of list) {
+      const nm = String(m?.name ?? "").trim();
+      const uid = String(m?.userId ?? "").trim();
+      if (!nm || !uid) continue;
+      if (!byName.has(nm)) byName.set(nm, new Set());
+      byName.get(nm).add(uid);
+    }
+    for (const m of list) {
+      const nm = String(m?.name ?? "").trim();
+      m.__needId = (byName.get(nm)?.size ?? 0) > 1;
+    }
+  }
   // ⚠️ 2026-10-05：这次上下文里出现的「同款机器人」（见下面 `who` 那段）——
   //    收集起来在最前面统一解释一句。
   const botHits = [];
@@ -905,7 +1033,11 @@ export function contextText(groupId, excludeText = '', excludeIds = [], opts = {
           : isBot
             ? '【⚠️ 另一个在模仿你的家伙，不是你】'
             : '';
-    const at = m.atMe ? '[@了你] ' : '';
+    /* ⚠️⚠️ 2026-11-30 改（现场 200000009 01:48）——
+     *   提示词里明明写着 `<主人>（01:39）[@了你] 真的吗`，她的思考链却写「**这次没有@我**」
+     *   ⇒ 判成"不该接"、去调了 `不接` 那个工具（被闸门拒了，白烧一轮思考 ✗）
+     *   `[@了你]` 夹在「时间」和正文中间，太不起眼 ⇒ 换成 ❗ 开头，一眼能看见 ✓ */
+    const at = m.atMe ? '❗@了你 ' : '';
     // ⚠️ 带上 QQ 号。用户反馈「多人高密度发言时还是认错人」——
     //    只给昵称的话，一堆人同时说话时很容易把事对错人。
     //    自己那行不用带（已经标了【你自己说的】）。
@@ -951,7 +1083,9 @@ export function contextText(groupId, excludeText = '', excludeIds = [], opts = {
     //    （用户截图那次就是这个：`@她 @一个小阿萨 他说的` → 她答「哪个他…名字呢」✗）。
     const atWho =
       Array.isArray(m.atNames) && m.atNames.length ? `[@了${m.atNames.join('、')}] ` : '';
-    lines.push(`${who}${m.name}${id}（${when}）${at}${atWho}${body}`);
+    /* ⚠️ 2026-11-27：**QQ 号只在重名时才带** —— 原来每条都挂 `(10000004)`，
+     *   10 个字省下来就是一段话；真重名了（两个"Anon"）才加号区分 ✓ */
+    lines.push(`${who}${m.name}${m.__needId ? id : ""}（${when}）${at}${atWho}${body}`);
   }
   if (!lines.length) return '';
   // ⚠️⚠️ 2026-10-03 加（用户：「会把**半小时之前的事当成刚发生的**」）：

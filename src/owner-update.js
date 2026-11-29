@@ -37,6 +37,8 @@ import { log } from './log.js';
 import { reloadKnowledge } from './knowledge.js';
 import { backupKnowledge } from './backup.js';
 import { streamChat } from './llm.js';
+// ⚠️ 2026-11-28：后台记忆维护统一只在 `observe.window` 那几个时段跑（别顶掉聊天缓存）
+import { quietBlockReason } from './quiet-window.js';
 
 const FILE = join(KNOWLEDGE_DIR, 'owner.md');
 const STATE_FILE = process.env.QQBOT_OWNER_UPDATE_FILE
@@ -81,13 +83,20 @@ function saveState() {
 }
 
 /**
- * 记一条他私聊里说的话。
- * ⚠️ 群里的**不收** —— 这条链路的输入必须是"他私下跟你说的"，
- *   群里别人也在看，收进来等于把他的私事混进公共上下文。
+ * 记一条**他本人**说的话。
+ *
+ * ⚠️⚠️ 2026-11-28 改：**群里的也收**（用户：「主人知识库应该是会在各处总结而不是只在私聊总结吧」）——
+ *   原来这里写 `message_type !== 'private' ⇒ 不收`，理由是"群里别人也在看，等于把私事混进公共上下文"。
+ *   但那条理由**不成立**：`owner.md` 只在**他本人说话时**才注入（`prompt-lite.js` 的
+ *   `ownerBlock()` 由 `isOwner` 闸着），群友那几轮**根本读不到这份文件**
+ *   ⇒ 收群里的既不会泄给谁，又能让她的资料**更全**（他在群里说的话比私聊多得多）✓
+ *
+ *   ⚠️ 仍然**只收他本人**（下面那道 `user_id` 闸），别人的话一个字都不进 ✗
  */
 export function note(event, text) {
   if (c().enable === false) return false;
-  if (event?.message_type !== 'private') return false;
+  const mt = String(event?.message_type ?? '');
+  if (mt !== 'private' && mt !== 'group') return false;
   if (String(event?.user_id ?? '') !== String(config.ownerQQ ?? '')) return false;
   const t = String(text ?? '')
     .replace(/\s+/g, ' ')
@@ -202,6 +211,11 @@ function buildPrompt(ownerText, msgs) {
 export async function maybeUpdate(now = Date.now(), opts = {}) {
   const d = due(now);
   if (!d.ok) return d;
+  /* ⚠️ 2026-11-28 加（用户：「总结时间应该也是在那几个窗口内吧」）——
+   *   这条链每次要打一次模型（`owner.md` 全文几千字一起喂）⇒ 同样只放在
+   *   `observe.window` 那几个时段里跑；`force`（界面手动跑 / 排障）不受限 ✓ */
+  const blocked = quietBlockReason({ force: opts.force === true });
+  if (blocked) return { ok: false, reason: blocked };
   if (running) return { ok: false, reason: '上一次还在跑' };
   running = true;
   try {

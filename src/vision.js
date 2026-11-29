@@ -18,6 +18,9 @@ import { log } from './log.js';
 //    图片会占不少输入 token（一张图 + 提示词），不记账的话
 //    "余额掉得比账本快"就有它一份。
 import { record as recordSpend } from './spend.js';
+/* ⚠️ 2026-11-30：识图**完全跟随 providers**（用户要求）—— 用和聊天同一条链，
+ *   不再自己配 model / baseURL。⚠️ llm.js 不 import vision.js ⇒ 无循环 ✓ */
+import { providerChain } from './llm.js';
 
 /** 各模型的推荐参数：推理模型要给足 token，不然回答会被思考过程挤掉 */
 const VISION_MODELS = {
@@ -303,12 +306,34 @@ export async function describeImageDetailed(image, opts = {}) {
    *    ⇒ 她明明在线，却说「那张图到底是什么呀…我又看不见」✗
    *    现在 `vision.baseURL` / `vision.apiKey` **配了就优先**（识图钉死云端），
    *    留空才回落主模型 —— 老配置行为完全不变 ✓ */
-  const baseURL = String(config.vision?.baseURL || config.llm.baseURL || '').replace(/\/+$/, '');
-  const key = config.vision?.apiKey || config.llm.apiKey;
-  if (!baseURL || !key) return { text: '', skipped: '没配置模型' };
-
-  const model = opts.model ?? config.vision?.model ?? DEFAULT_VISION_MODEL;
-  const preset = VISION_MODELS[model] ?? { maxTokens: DEFAULT_MAX_TOKENS, reasoning: true };
+  /* ⚠️⚠️⚠️ 2026-11-30 定稿（用户：「**vision 的模型应该完全跟随 providers 的设置**」）——
+   *
+   *   识图**不再有自己的 model / baseURL**，直接用 `providers` 那条链（和聊天完全同一套）：
+   *     · 顺序 = `providers` 数组顺序（本地探活挂了会被自动剔掉）；
+   *     · **第一个出了描述就用它**，出不来就顺到下一家；
+   *     · 所以「本地在跑就用本地、本地关了自动落到下一家」——全看 `providers` 怎么配 ✓
+   *
+   *   ⚠️ 用 `providerChain(true)`（**忽略 `autoFallback`**）：那个开关管的是
+   *      「**主聊天**要不要跨家兜底」，而识图是"出不来就没图看"，必须能往下试 ✓
+   *   ⚠️ 配置里 `vision.model` / `vision.baseURL` / `vision.apiKey` 从此**不再被读**
+   *      （vision 段只留 `enable` / `describeStickers` / `maxBytes` / `thinking`）✓ */
+  let chain = [];
+  try {
+    chain = providerChain(true) ?? [];
+  } catch (e) {
+    log.warn(`识图：取 provider 链失败（${e.message}）⇒ 退回 config.llm`);
+  }
+  if (!chain.length) {
+    chain = [
+      {
+        name: '当前',
+        baseURL: String(config.llm?.baseURL ?? ''),
+        apiKey: String(config.llm?.apiKey ?? ''),
+        model: String(config.llm?.model ?? ''),
+      },
+    ];
+  }
+  if (!chain.some((ep) => ep.baseURL && ep.apiKey)) return { text: '', skipped: '没配置模型' };
 
   /* ⚠️ 识图这条出网路原本**完全没过脱敏**（它自己 fetch，不走 llm.js）——
    *    prompt 里如果带了群名/群友名字，是明文发给中转站的。
@@ -325,10 +350,7 @@ export async function describeImageDetailed(image, opts = {}) {
   }
 
   const body = {
-    model,
-    // ⚠️ 推理模型（flash）的思考过程会计入 completion_tokens。
-    //    给少了会出现「思考完了但正文被截断成空」——踩过这个坑。
-    max_tokens: opts.maxTokens ?? preset.maxTokens,
+    // ⚠️ model / max_tokens / thinking 由下面 `attempt()` 按**每一家的模型名**填
     temperature: 0.2, // 描述要稳，不要发挥
     messages: [
       {
@@ -341,54 +363,67 @@ export async function describeImageDetailed(image, opts = {}) {
     ],
   };
 
-  // ── 关掉思考链 ──
-  // ⚠️ 实测（同一张图）：
-  //      flash + 思考   → 6.7s，完成 1071 tok（其中思考 836），描述 338 字
-  //      flash 关思考   → 2.1s，完成  254 tok（思考   0），描述 386 字
-  //    **快 3.2 倍，描述还更长。** 描述图片这活儿不需要推理链，
-  //    思考纯粹是白烧时间和 token（用户抱怨过识图 30 秒太慢）。
-  //    deepseek-flash 支持这个参数；老模型不认就被服务端忽略，无副作用。
-  if (config.vision?.thinking === false || preset.reasoning === false) {
-    body.thinking = { type: 'disabled' };
-  }
-
-  try {
-    const r = await fetch(`${baseURL}/chat/completions`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(120000),
-    });
-    if (!r.ok) {
-      const t = await r.text().catch(() => '');
-      log.warn(`识图失败 HTTP ${r.status}：${t.slice(0, 200)}`);
-      return { text: '', skipped: `接口报错 HTTP ${r.status}`, model };
-    }
-    const j = await r.json();
+  /* ⚠️ 实测（同一张图，flash）：带思考 6.7s / 关思考 2.1s，描述还更长
+   *   ⇒ 能关就关（`VISION_MODELS` 里标了 `reasoning: false` 的那几家）；
+   *   ⚠️ 推理模型的思考计入 completion_tokens，`max_tokens` 给少了会"思考完正文被截空" ✗ */
+  const attempt = async (bURL, bKey, mdl) => {
+    const bdy = { ...body, model: mdl };
+    const ps = VISION_MODELS[mdl];
+    bdy.max_tokens = opts.maxTokens ?? ps?.maxTokens ?? DEFAULT_MAX_TOKENS;
+    if (config.vision?.thinking === false || ps?.reasoning === false) bdy.thinking = { type: 'disabled' };
+    else delete bdy.thinking;
     try {
-      if (j.usage) recordSpend({ model, usage: j.usage });
-    } catch (e) {
-      log.debug(`记账失败（不影响主流程）：${e.message}`);
-    }
-    let out = String(j.choices?.[0]?.message?.content ?? '').trim();
-    // ⚠️ 必须还原：否则描述里全是 @U12@ 这种占位符，后面拼进上下文会看不懂
-    if (pv && out) {
-      try {
-        out = privacy.unmask(out, pv.map);
-      } catch (e) {
-        log.debug(`[脱敏] 识图结果还原失败（保留占位符）：${e.message}`);
+      const r = await fetch(`${String(bURL).replace(/\/+$/, '')}/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${bKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(bdy),
+        signal: AbortSignal.timeout(120000),
+      });
+      if (!r.ok) {
+        const t = await r.text().catch(() => '');
+        log.warn(`识图失败 HTTP ${r.status}（${mdl}）：${t.slice(0, 200)}`);
+        return { text: '', skipped: `接口报错 HTTP ${r.status}`, model: mdl };
       }
+      const j = await r.json();
+      try {
+        if (j.usage) recordSpend({ model: mdl, usage: j.usage });
+      } catch (e) {
+        log.debug(`记账失败（不影响主流程）：${e.message}`);
+      }
+      let out = String(j.choices?.[0]?.message?.content ?? '').trim();
+      // ⚠️ 必须还原：否则描述里全是 @U12@ 这种占位符，后面拼进上下文会看不懂
+      if (pv && out) {
+        try {
+          out = privacy.unmask(out, pv.map);
+        } catch (e) {
+          log.debug(`[脱敏] 识图结果还原失败（保留占位符）：${e.message}`);
+        }
+      }
+      if (!out) {
+        log.warn(`识图返回空（模型 ${mdl} 可能不支持视觉，或 token 不够）`);
+        return { text: '', skipped: '模型返回空', model: mdl };
+      }
+      log.info(`识图完成：${(data.bytes / 1024).toFixed(0)}KB → ${out.length} 字描述（${mdl}）`);
+      return { text: out, skipped: null, model: mdl };
+    } catch (e) {
+      log.warn(`识图出错（${mdl}）：${e.message}`);
+      return { text: '', skipped: `识图出错：${e.message}`, model: mdl };
     }
-    if (!out) {
-      log.warn(`识图返回空（模型 ${model} 可能不支持视觉，或 token 不够）`);
-      return { text: '', skipped: '模型返回空', model };
-    }
-    log.info(`识图完成：${(data.bytes / 1024).toFixed(0)}KB → ${out.length} 字描述（${model}）`);
-    return { text: out, skipped: null, model };
-  } catch (e) {
-    log.warn(`识图出错：${e.message}`);
-    return { text: '', skipped: `识图出错：${e.message}`, model };
+  };
+
+  /* ── 按 `providers` 的顺序一家一家试（2026-11-30 定：完全跟随 providers）──
+   *   ⚠️ `opts.model` 只给测试用：指定了它就**只试第一家**、把模型名换掉 ✓ */
+  const tried = [];
+  for (const ep of chain) {
+    if (!ep.baseURL || !ep.apiKey) continue;
+    const mdl = String(opts.model ?? ep.model ?? '').trim() || DEFAULT_VISION_MODEL;
+    const res = await attempt(ep.baseURL, ep.apiKey, mdl);
+    if (res.text) return res;
+    tried.push(`${ep.name || ep.id || mdl}: ${res.skipped}`);
+    if (opts.model) return res; // 测试指定了模型 ⇒ 不往下试
+    log.info(`识图：${ep.name || mdl} 没出结果（${res.skipped}）⇒ 试下一家`);
   }
+  return { text: '', skipped: `全部失败（${tried.join('；') || '没有可用端点'}）`, model: '' };
 }
 
 /**
@@ -402,8 +437,13 @@ export async function describeImage(image, opts = {}) {
 
 /** 哪些模型能用来看图（给管理界面提示用） */
 export function visionModelInfo() {
+  let first = '';
+  try {
+    first = String(providerChain(true)[0]?.model ?? '');
+  } catch {}
   return {
-    visionModel: config.vision?.model ?? DEFAULT_VISION_MODEL,
+    /* ⚠️ 2026-11-30：识图跟随 providers ⇒ 这里报的是**链里第一家**的模型名 */
+    visionModel: first || DEFAULT_VISION_MODEL,
     available: Object.keys(VISION_MODELS),
     currentModel: config.llm.model,
   };

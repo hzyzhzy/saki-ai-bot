@@ -39,25 +39,35 @@ const KDIR = knowledgePrivateDir();
 const LEARNED = 'learned.md';
 
 /**
- * 最近一篇日记（`diary/YYYY-MM-DD.md`）。
+ * 最近几天的日记（`diary/YYYY-MM-DD.md`，新的在前，最多 `days` 篇）。
  * ⚠️ 这里**直接读盘、不 import `diary.js`** —— 那个模块会连带 llm/recent，
  *    而 knowledge.js 是所有提示词的拼装点，多引一层容易成环。
- * @returns {{date:string, text:string}|null}
+ *
+ * ⚠️⚠️ 2026-11-27 改（用户：「**日记可以多写一点字数，每次只拼 3 天的日记进模型就行了**」）——
+ *   原来只拼**最近一篇**（900 字），所以日记写长了也没用，只看得见一天。现在：
+ *     · 单篇可以写长（`diary.js` 的 SYS 放到 300~500 字）；
+ *     · 但每次只拼**最近 3 天**，每篇截 700 字 ⇒ 最多约 2,100 字 ≈ 1,350 token。
+ *   ⚠️ 别把天数量放大：它在 kTail 里**每轮都注入**，多一天就是每轮多付一份 prefill。
+ * @returns {Array<{date:string, text:string}>} 新的在前；一篇都没有就是空数组
  */
-function latestDiary() {
+function recentDiaries(days = 3) {
   const dir = join(knowledgePrivateDir(), 'diary');
   try {
     const names = readdirSync(dir)
       .filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f))
-      .sort();
-    if (!names.length) return null;
-    const f = names[names.length - 1];
-    const raw = readFileSync(join(dir, f), 'utf8');
-    // 去掉文件头那行 `# 2026-11-27 星期四`
-    const text = raw.replace(/^#\s+[^\n]*\n+/, '').trim();
-    return text ? { date: f.replace(/\.md$/, ''), text } : null;
+      .sort()
+      .reverse()
+      .slice(0, Math.max(1, days));
+    const out = [];
+    for (const f of names) {
+      const raw = readFileSync(join(dir, f), 'utf8');
+      // 去掉文件头那行 `# 2026-11-27 星期四`
+      const text = raw.replace(/^#\s+[^\n]*\n+/, '').trim();
+      if (text) out.push({ date: f.replace(/\.md$/, ''), text });
+    }
+    return out;
   } catch {
-    return null;
+    return [];
   }
 }
 /**
@@ -219,6 +229,18 @@ function load() {
          *      会单独给一段 —— 那才是"用到才给"的正确用法，
          *      知识库里这份是**全量重复注入**（0.9 KB 白占 + 每 16 分钟废一次缓存）✓ */
         if (n.toLowerCase() === 'memes-auto.md') continue;
+        /* ⚠️⚠️⚠️ 2026-11-27 加（用户：「压缩提示词」—— 本地 4B ctx 只有 40,960，
+         *   而请求实测 43,291 token 被 llama.cpp 直接拒收：
+         *   `request (43291 tokens) exceeds the available context size (40960 tokens)`）——
+         *
+         *   `phrases.md` 是 `phrases.js` 的**数据文件**，它已经通过
+         *   `buildLitePrompt()` 的 `phrasesBlock()` **单独拼进提示词**了（还带着引导语）。
+         *   ⇒ 知识库再注入一份 = **同一张口癖表在提示词里出现两次**
+         *     （1,347 字 ≈ 950 token 纯白占）✗
+         *
+         *   实测：lite 提示词 51,005 字里口癖库占约 2,700 字（两份）。
+         *   ⇒ **只保留 `phrasesBlock()` 那一份**，内容一个字不少 ✓ */
+        if (n.toLowerCase() === 'phrases.md') continue;
         if (collected.some((c) => c.name.toLowerCase() === n.toLowerCase())) continue;
         collected.push({ name: n, file: join(root, n), from: 'knowledge' });
       }
@@ -766,7 +788,18 @@ export function whoIsBrief(text, groupId = '') {
   if (!t) return '';
   const gf = groupFiles.get(String(groupId ?? '').trim());
   const sources = [];
-  if (gf?.content) sources.push(gf.content);
+  /* ⚠️⚠️ 2026-11-27 加（用户：「群里大事记录的时候记一下是哪个群，如果问到就能回答」）——
+   *   现场：她记得「你昨天半夜还在折腾记忆架构」，他一问「我在哪个群发的」就答不上来 ——
+   *   因为这段印象**只给内容、不说它是哪个群的** ✗
+   *   ⇒ 前面钉一句来源（群号），她就能照实说"在我们群" / "群 <号>" ✓ */
+  if (gf?.content) {
+    const gidNow = String(groupId ?? '').trim();
+    sources.push(
+      `（下面这些是**群 ${gidNow}** 自己的印象 —— 说到里面的事就说是**这个群**发生的；` +
+        '别当成别的群、也别当成私聊里的事 ✗）\n' +
+        gf.content,
+    );
+  }
   const extra = extraPeopleContent();
   if (extra) sources.push(extra);
   // ⚠️⚠️ 2026-09-26：「服务器库里的**人员名录**」也要算进来。
@@ -1326,7 +1359,106 @@ export function knowledgeText(opts = {}) {
         '那是**之前**的话 —— **一律以这里写的为准**，直接照着答，别再重复"还没导入"。',
     );
     // ⚠️ 过一遍"群归属"：不属于这个群的群标签块会被摘掉（内容不会丢，只是不给别的群看）
-    parts.push(chosen.map((f) => scopeForGroup(f.content, gid)).filter(Boolean).join('\n\n---\n\n'));
+    /* ⚠️⚠️⚠️ 2026-11-27 加（用户：「**为什么这个对话花一毛钱**」）——
+     *
+     *   `knowledge/owner.md` 末尾有一段「他最近的近况（48 小时）」，
+     *   由 `observe` 每 20~30 分钟往里追加（`ls` 就能看到 mtime 一直在动，实测 14:09 刚写过）。
+     *   它夹在那份 11.6 万字资料文件的中间（约 8 万字处）⇒ **每追加一条，后面 7 万多字全废**。
+     *
+     *   实测（`state/think-log.json`，私聊 14:12:34）：
+     *     输入 106,193 tok，命中只有 **52,352（49%）**，未命中 53,841 ⇒ **一条 ¥0.1107**
+     *     —— 而且是在半价之外的高峰时段，正常价的一半就能省下。
+     *   对照：同一份提示词里"他的身份 / 经历 / 要求"那些**不变**的部分，
+     *     相邻两轮的公共前缀本来能到 88.9%（139,219 / 156,544 字）✓
+     *
+     *   ⇒ 注入前把这一段**切出来**，交给 `pushTail` 落到提示词最末尾：
+     *     静态区不再含它 ⇒ 前缀稳住；内容一个字不少，照样在上下文里 ✓
+     *   ⚠️ 别改成"删掉" —— 那段是"他最近在忙什么"，答「你不是明天要国考吗」全靠它 ✗
+     *   ⚠️ 只认 `owner.md`：别的文件里就算出现同名注释也不动（免得误伤）✓ */
+    const OWNER_RECENT_RE = /<!--\s*OWNER-RECENT:BEGIN[\s\S]*?OWNER-RECENT:END\s*-->/;
+    /* ⚠️ 2026-11-27 加：**印象块**（`owner-recent.js` 的 `refreshImpression` 写的）。
+     *   它是"从往事里归纳出来的他是什么样的人"，同样要挪到 kTail 里 ——
+     *   留在静态前缀里的话，一天重算一次就整段缓存失效一次 ✗ */
+    const OWNER_IMP_RE = /<!--\s*OWNER-IMPRESSION:BEGIN[\s\S]*?OWNER-IMPRESSION:END\s*-->/;
+    /* ⚠️⚠️⚠️ 2026-11-27 加**字数窗口**（用户：「改成 bot 和主人之间的大事，然后改成永不压缩
+     *   或删除，但是设定一个要拼进模型的窗口，到多少字截断」）——
+     *
+     *   原来是把整段 `<!-- OWNER-RECENT -->` **原样**拼进 kTail。而那份记忆现在**永不过期** ⇒
+     *   条目只会越攒越多，那段迟早吃掉整个上下文 ✗
+     *   ⇒ 这里只取**最近的那些行**、累加到 `OWNER_RECENT_CHARS` 就停；
+     *     更早的部分她要用时靠工具 `翻记忆` 现翻（`owner-recent.js` 的 `search`）✓
+     *   ⚠️ 这个数要和 `owner-recent.js` 的 `INJECT_CHARS` **一致**（两处都改） */
+    const OWNER_RECENT_CHARS = 2000;
+    const ownerRecent = [];
+    let ownerImp = '';
+    const stillChosen = [];
+    for (const f of chosen) {
+      let txt = scopeForGroup(f.content, gid);
+      if (!txt) continue;
+      if (String(f.name) === 'owner.md') {
+        // ① 印象块：抠出来放 kTail，原位留一句指路
+        const mi = String(txt).match(OWNER_IMP_RE);
+        if (mi) {
+          ownerImp = String(mi[0])
+            .replace(/^<!--\s*OWNER-IMPRESSION:BEGIN[\s\S]*?-->\s*/, '')
+            .replace(/<!--\s*OWNER-IMPRESSION:END\s*-->[\s\S]*$/, '')
+            .trim();
+          txt = String(txt).replace(OWNER_IMP_RE, '（你对他的印象在最后一节「你和他的往事」里）');
+        }
+        // ② 往事块：按字数窗口取最近的那些行
+        const m = String(txt).match(OWNER_RECENT_RE);
+        if (m) {
+          const lines = String(m[0])
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => /^-\s*\d{4}-\d{2}-\d{2}/.test(l));
+          let chars = 0;
+          const keep = [];
+          for (let i = lines.length - 1; i >= 0; i--) {
+            // 至少留一条（哪怕它自己就超窗口）
+            if (keep.length && chars + lines[i].length > OWNER_RECENT_CHARS) break;
+            keep.unshift(lines[i]);
+            chars += lines[i].length + 1;
+          }
+          ownerRecent.push({ lines: keep, total: lines.length, chars });
+          txt = String(txt).replace(
+            OWNER_RECENT_RE,
+            '（他和主人的往事不在这里 —— 在本提示词最后一节「你和他的往事」）',
+          );
+        }
+      }
+      stillChosen.push(txt);
+    }
+    parts.push(stillChosen.join('\n\n---\n\n'));
+    const orTotal = ownerRecent.reduce((n, x) => n + x.lines.length, 0);
+    if (orTotal || ownerImp) {
+      const hidden = ownerRecent.reduce((n, x) => n + (x.total - x.lines.length), 0);
+      const bits = ['\n# 【你和他的往事（你自己记的 · 永久保存）】\n'];
+      /* ⚠️ 印象**放在这一段的最上面**（用户：「在这个动态段的顶端自动完善整理她对我的印象
+       *   和想法和行为习惯」）—— 她回话时最先看到的是"他这个人怎么样"，
+       *   而不是二十条零散的事 ✓ */
+      if (ownerImp) {
+        bits.push(
+          '## 你对他是什么印象（你自己归纳的，会随日子更新）\n' +
+            '⚠️ 这是**你的判断**，不是别人告诉你的；说话时它影响你的语气和反应，' +
+            '但 🚫 **别把它当清单念出来**，也别跟人复述"我觉得你是个…的人" ✗\n\n' +
+            ownerImp +
+            '\n',
+        );
+      }
+      if (orTotal) {
+        bits.push(
+          '## 你们之间发生过的大事（一条都没删过，这里只列最近的一部分' +
+            (hidden > 0 ? ` · 还有 ${hidden} 条更早的，需要时用工具「翻记忆」按关键词翻` : '') +
+            '）\n' +
+            '⚠️ **同一件事别反复提**；该接的时候顺口带一句就行，别逐条汇报。\n' +
+            '⚠️ 他随口说起一个目标 / 一个习惯 / 一件以前的事，**你自己想到就翻**' +
+            '（不用等他问）—— 翻到了就自然地接话，不用报出处。\n\n' +
+            ownerRecent.map((x) => x.lines.join('\n')).join('\n'),
+        );
+      }
+      pushTail(bits.join(''));
+    }
   }
   // ── 这个群自己的资料库：**永远带上**（2026-09-15 晚加）────────────────
   //
@@ -1407,19 +1539,25 @@ export function knowledgeText(opts = {}) {
   }
   // ⚠️ 2026-11-27：**最近写的日记**（`src/diary.js` 每天夜里写一篇，只给她自己看）。
   //    为什么带进提示词：不带的话她根本不知道自己昨天写过什么，日记就只是躺在文件夹里的一堆字。
-  //    ⚠️ 只带**最近一篇**、且截断（默认 900 字）—— 日记是长期记忆，不是这一轮的谈资。
+  //    ⚠️ 只带**最近 3 天**（用户：「日记可以多写一点字数，每次只拼 3 天的日记进模型就行了」）——
+  //    单篇写长一点没关系，但天数不能放大：这段每轮都注入，多一天就是每轮多付一份 prefill。
   //    ⚠️ 放在 kTail（每轮会变的那一段）里，不碰静态前缀 ⇒ 不影响缓存 ✓
   try {
-    const d = latestDiary();
-    if (d) {
+    const ds = recentDiaries(3);
+    if (ds.length) {
+      const newest = ds[0].date;
+      const oldest = ds[ds.length - 1].date;
       pushTail(
         [
           '# 你最近写的日记（你自己写的，不是别人跟你说的）',
           '',
-          `这是你 ${d.date} 那天写的。可以照着它想起自己那几天在过什么日子；`,
+          ds.length === 1
+            ? `这是你 ${newest} 那天写的。`
+            : `这是你最近 ${ds.length} 天写的（${oldest} ~ ${newest}，新的在前）。`,
+          '可以照着它想起自己这几天在过什么日子；',
           '但**别把日记原样念出来**，也别跟人提「我写了日记」—— 有人问起近况才用它。',
           '',
-          d.text.slice(0, 900),
+          ds.map((d) => `## ${d.date}\n${d.text.slice(0, 700)}`).join('\n\n'),
         ].join('\n'),
       );
     }
@@ -1485,6 +1623,9 @@ export function knowledgeStats() {
     names: [...files.map((f) => f.name), ...groupNames, LEARNED],
     /** 群资料库：群号列表 + 每个群的字符数（界面要显示"哪些群有自己的一份"） */
     groupFiles: [...groupFiles.entries()].map(([gid, g]) => ({ groupId: gid, name: g.name, chars: g.content.length })),
+    /* ⚠️ 2026-11-27 加（记忆页「容量面板」）：**每个知识库文件各多少字** ——
+     *   界面要按分类画比例条，只知道总数没法看比例 ✓ */
+    fileSizes: files.map((f) => ({ name: f.name, chars: f.content.length })),
     chars:
       files.reduce((n, f) => n + f.content.length, 0) +
       [...groupFiles.values()].reduce((n, g) => n + g.content.length, 0),

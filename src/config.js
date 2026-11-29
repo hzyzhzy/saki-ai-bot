@@ -389,6 +389,12 @@ const DEFAULTS = {
     requireAtInGroup: true,
     keywords: [],
     historyRounds: 6,
+    /* ⚠️ 2026-11-27 加（用户：「把全量聊天上下文限制也改成等量字数限制吧，**消息限制太机械了**」）——
+     *   全量那边原来只按「轮数 × 2」取条数：短句时 60 条才 1 千多字（窗口浪费），
+     *   长句时 60 条能到 8 千字（把本地 4B 的 ctx 顶爆）。
+     *   ⇒ 条数照旧，取完再按**总字数**从新往旧削，上限就是这个（0 = 不限制）。
+     *   ⚠️ 按号可以在 `accounts/<QQ>.yml` 的 `trigger` 段里覆盖 ✓ */
+    historyMaxChars: 10000,
     cooldownMs: 1500,
     maxInputChars: 1000,
   },
@@ -1498,6 +1504,21 @@ function load() {
   );
   cfg.context.dm.maxChars = Math.max(500, Number(cfg.context.dm.maxChars) || 3000);
   cfg.context.maxChars = Math.max(200, Number(cfg.context.maxChars) || 1200);
+  /* ⚠️ 2026-11-27 加：**云端（全量）单独一档群聊记录上限**（用户：「这么看云端全量设的
+   *   群聊历史窗口还可以开得大得多」）——
+   *   容量面板实测：全量最大占用才 12.1%（127,224 / 1,048,576 token），
+   *   而本地已经 91.6%（45,012 / 49,152）⇒ **不能把同一份上限给两边**：
+   *   云端放开、本地不动（本地多一万字就直接顶爆，前缀被截断、缓存归零）✗
+   * 不配就等同 `maxChars`（老行为不变）。 */
+  cfg.context.maxCharsFull = Math.max(
+    cfg.context.maxChars,
+    Number(cfg.context.maxCharsFull) || cfg.context.maxChars,
+  );
+  /* ⚠️ 2026-11-27 加：群聊记录**分段的时间桶**（用户：「最好分段固定变化，例如攒够多少
+   *   再删多少旧的，不会一直破坏缓存率」）——
+   *   历史按 N 分钟一桶对齐，桶一旦满了内容就不再变，只有当前桶在长 ⇒ 缓存能一直命中。
+   *   不配就 10 分钟。 */
+  cfg.context.bucketMs = Math.max(60000, Number(cfg.context.bucketMs) || 10 * 60 * 1000);
   cfg.context.forwardTtlMs = Math.max(60000, Number(cfg.context.forwardTtlMs) || 600000);
   // 连发消息合并（同一个人短时间内发好几条 → 合成一次回复）
   // 群友性格/大事的暗中观察（后台攒够条数自动总结）
@@ -1626,6 +1647,10 @@ function load() {
   cfg.observe.enable = cfg.observe.enable !== false;
   // 攒够多少条群消息就总结一次
   cfg.observe.threshold = Math.max(20, Number(cfg.observe.threshold) || 200);
+  /* ⚠️ 2026-11-27（用户：「自动观察总结尽量集中一个时间…防止反复冲掉缓存」）——
+   *   观察只在这个时段里跑（`04:00-06:00` / 跨夜写 `23:00-05:00`）；
+   *   **留空 = 不限**（老行为）。判据在 `observe.js` 的 `inObserveWindow()` ✓ */
+  cfg.observe.window = String(cfg.observe.window ?? '').trim();
   // 多久检查一次（毫秒）
   cfg.observe.checkIntervalMs = Math.max(60000, Number(cfg.observe.checkIntervalMs) || 600000);
   // 同一个群两次总结之间至少隔多久（防小群几分钟就重跑一遍、把旧记忆写成重复碎片）

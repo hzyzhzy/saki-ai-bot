@@ -164,11 +164,25 @@ if (Test-Port 3001) {
       } else {
         Write-Step '      QQ 客户端已在跑'
       }
-      # ⚠️⚠️ 2026-09-21 加（**开机实测踩到的第二个坑**）：**幂等**。
-      #    01:24 那次起了**两个** SnowLuma —— 第二个发现 5099 被占，**退到了 5100**
-      #    （它日志：`port 5099 is in use, using 5100 instead`）。两个实例以后会抢 3001。
-      if (@(Get-NetTCPConnection -LocalPort 5099 -State Listen -ErrorAction SilentlyContinue).Count -gt 0) {
-        Write-Step '      SnowLuma 已经在跑（5099 在听）—— 跳过启动'
+      # ⚠️⚠️⚠️ 2026-11-27 修（开机实测：自启脚本连跑两轮、各拉起一个 SnowLuma ⇒ **两个抢 3001、
+      #   谁都没绑上**，机器人一直 `ECONNREFUSED 127.0.0.1:3001` 重连）——
+      #
+      #   根因就是下面那句判断：**它只查 5099 端口**。而"拉起"是**异步**的 ——
+      #   第 1 轮拉起后 5099 要好几秒才绑上，第 2 轮（"没齐就等 20 秒重试"那条路）
+      #   查 5099 还空着 ⇒ **又拉一个** ✗
+      #   （当天现场：14:46:35 起了 33648、14:47:21 又起 36408，间隔 46 秒）
+      #
+      #   ⇒ 判据换成**进程存在**（认 `ExecutablePath -like 'C:\SnowLuma*'`，AGENTS 那条规矩），
+      #      进程是同步就能查到的，不依赖它绑定任何一个端口 ✓
+      #   ⚠️ 正常情况 SnowLuma 是**两个 node 进程**（父 + 占 3001 的子）⇒ 只能判"≥1 就跳过"，
+      #      别写成 `-eq 1`（那会把正常状态判成异常、反而又拉一个）✗
+      $snowProcs = @(
+        Get-Process node -ErrorAction SilentlyContinue |
+          Where-Object { try { $_.Path -like 'C:\SnowLuma*' } catch { $false } }
+      )
+      $port5099 = @(Get-NetTCPConnection -LocalPort 5099 -State Listen -ErrorAction SilentlyContinue).Count
+      if ($snowProcs.Count -gt 0 -or $port5099 -gt 0) {
+        Write-Step "      SnowLuma 已经在跑（进程 $($snowProcs.Count) 个 / 5099=$($port5099) 个）—— 跳过启动"
       } elseif (Test-Path $snowVbs) {
         Write-Step '      拉起 SnowLuma…'
         Start-Process -FilePath 'wscript.exe' -ArgumentList '//nologo', $snowVbs -ErrorAction SilentlyContinue | Out-Null

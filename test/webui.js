@@ -32,6 +32,27 @@ const check = (ok, label) => {
   if (!ok) failures++;
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/* ⚠️⚠️ 2026-11-30 加（真踩了，用户一句「卡住了」）——
+ *   给「状态机」页加样式时随手写了 `function esc(s)`，而页面里**早就有**
+ *   顶层 `const esc = ...`（同一个词法作用域）⇒ SyntaxError: Identifier
+ *   'esc' has already been declared ⇒ **整个 <script> 块一个字都不执行**
+ *   ⇒ 页面看着完整（HTML 是服务端渲染的）、但**所有按钮都点不动**。
+ *   而当时这个测试**全绿**，因为它只查 HTML 结构、不查 JS 语法 ✗
+ *   ⇒ 补这一条：三段 <script> 拼起来用 new Function **只编译不执行**过一遍语法。 */
+{
+  const html = readFileSync('src/webui.html', 'utf8');
+  const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  let syntaxOk = true;
+  let why = '';
+  try {
+    // eslint-disable-next-line no-new-func
+    new Function(blocks.join('\n'));
+  } catch (e) {
+    syntaxOk = false;
+    why = String((e && e.message) || e);
+  }
+  check(syntaxOk, '三个 <script> 拼起来语法正确（重名/语法错会让整页点不动）' + (why ? ' — ' + why : ''));
+}
 
 // 临时配置：深拷贝真实配置，改端口，避免动到用户文件
 const realCfg = configWithOnebot();

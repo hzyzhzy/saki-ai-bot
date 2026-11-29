@@ -74,11 +74,30 @@ function portOpen(port, timeoutMs = 1500) {
  * @returns {Promise<{onebot:boolean, webui:boolean}>}
  */
 export async function running(opts = {}) {
-  const [onebot, webui] = await Promise.all([
+  /* ⚠️⚠️⚠️ 2026-11-27 修（用户截图：管理台「协议端进程：**没在跑**」，可 SnowLuma 明明活着）——
+   *
+   *   原来只查一个端口：`config.napcat?.webuiPort ?? 6099`。那是 **NapCat 的**管理端口，
+   *   而协议端早就换成 SnowLuma 了 —— 它的 WebUI 是 **5099**（老版）/ **5600**（新版第一顺位）/
+   *   **5601**（5600 被占时它自己退到这儿，日志里的 `port 5600 is in use, using 5601 instead`）✗
+   *   ⇒ 三个端口一个都对不上 ⇒ `webui: false` ⇒ 界面永远显示"没在跑"，
+   *     连"显示二维码 / 重新出码"那些按钮也跟着不可用 ✗
+   *
+   *   ⇒ 把 SnowLuma 这几个端口一起算进来，**任一听就在跑**：
+   *     · 它是"进程还活着"的判据，跟 QQ 登没登录无关（等登录阶段也绑着 WebUI）✓
+   *     · 并发探、每个都有超时 ⇒ 最坏也就多几百毫秒 ✓
+   *   ⚠️ 别把它写成"精确等于某个端口" —— SnowLuma 会因为端口被占自己退位（5600 → 5601），
+   *      写死一个就又会误判成"没在跑" ✗ */
+  const ports = [
+    opts.webuiPort ?? (config.napcat?.webuiPort ?? 6099),
+    5099,
+    5600,
+    5601,
+  ];
+  const [onebot, ...w] = await Promise.all([
     portOpen(opts.onebotPort ?? onebotPort()),
-    portOpen(opts.webuiPort ?? (config.napcat?.webuiPort ?? 6099)),
+    ...ports.map((p) => portOpen(p)),
   ]);
-  return { onebot, webui };
+  return { onebot, webui: w.some(Boolean), webuiPorts: ports, webuiOpen: w };
 }
 
 /** 关掉残留的 QQ / NapCat 宿主进程（它们没被注入 NapCat 时，会挡着新的注入） */

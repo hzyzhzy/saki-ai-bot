@@ -567,6 +567,40 @@
     /* ⚠️ `.pill` 是**胶囊**（border-radius:20px 且高度很小）—— 不参与放大，
        否则会从胶囊变成方块。同理 `.blob` / 标题圆点是正圆，见下面那条。 */
     .pill{ border-radius:999px }
+
+/* ── 状态机页（2026-11-30）────────────────────────────
+   左边一条色条表示状态，卡片按分组平铺；全部用主题变量，深色模式自动跟着变 ✓ */
+.mch-legend{font-size:11.5px;padding:1px 7px;border-radius:999px;margin-left:6px;border:1px solid var(--line);color:var(--dim)}
+.mch-legend.l-ok{color:var(--ok);border-color:var(--ok)}
+.mch-legend.l-live{color:var(--accent);border-color:var(--accent-line)}
+.mch-legend.l-warn{color:var(--warn);border-color:var(--warn)}
+.mch-legend.l-err{color:var(--err);border-color:var(--err)}
+.mch-sec{display:flex;align-items:baseline;gap:10px;margin:20px 2px 8px}
+.mch-sec h3{margin:0;font-size:15px;font-weight:600;color:var(--text)}
+.mch-hint{font-size:12px;color:var(--dim)}
+.mch-cards{display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(290px,1fr))}
+.mch-card{position:relative;overflow:hidden;background:var(--card);border:1px solid var(--line);
+  border-radius:var(--radius);padding:12px 14px 12px 17px}
+.mch-card::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--dim2);opacity:.7}
+.mch-card.t-ok::before{background:var(--ok);opacity:1}
+.mch-card.t-live::before{background:var(--accent);opacity:1}
+.mch-card.t-warn::before{background:var(--warn);opacity:1}
+.mch-card.t-err::before{background:var(--err);opacity:1}
+.mch-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.mch-name{font-weight:600;font-size:14px;color:var(--text)}
+.mch-badge{font-size:11px;padding:2px 8px;border-radius:999px;white-space:nowrap;
+  background:var(--card2);border:1px solid var(--line);color:var(--dim)}
+.mch-card.t-ok .mch-badge{color:var(--ok);border-color:var(--ok)}
+.mch-card.t-live .mch-badge{color:var(--accent);border-color:var(--accent-line)}
+.mch-card.t-warn .mch-badge{color:var(--warn);border-color:var(--warn)}
+.mch-card.t-err .mch-badge{color:var(--err);border-color:var(--err)}
+.mch-rows{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;font-size:12.5px}
+.mch-k{color:var(--dim);white-space:nowrap}
+.mch-v{color:var(--text);word-break:break-word}
+.mch-note{margin-top:7px;font-size:11.5px;color:var(--dim2)}
+.mch-empty{font-size:13px;color:var(--dim)}
+@media (min-width:860px){.mch-card.span2{grid-column:span 2}}
+body.dark .mch-card{background:var(--card)}
 </style>
 </head>
 <body>
@@ -632,16 +666,21 @@
       <button data-tab="quest">二级剧情</button>
       <button data-tab="affinity">好感度 / 好友</button>
       <button data-tab="workmode">工作模式</button>
+      <!-- ⚠️ 2026-11-27 加：定时任务（她排的提醒/关注 + 系统固定节奏，可改可删） -->
+      <button data-tab="sched">定时任务</button>
       <!-- ⚠️ 2026-10-19 加：工具调用次数（长条卡片 + 累计/今日） -->
       <button data-tab="tools">工具调用</button>
       <!-- ⚠️ 2026-11-11 加：思考链（每条消息一张卡片，实时逐行输出思考过程） -->
-      <button data-tab="think">思考链</button>
+      <button data-tab="think" class="on">思考链</button>
     </div>
     <div class="navsec">
       <div class="navgrp">运行</div>
-      <!-- ⚠️ 默认页是 QQ登录（用户要求：进去先看登录状态）—— 这个 class="on" 不许挪 -->
-      <button data-tab="qqlogin" class="on">QQ登录</button>
+      <!-- ⚠️ 默认页是**思考链**（2026-11-30 用户改的，原来是 QQ登录）—— class="on" 在哪个按钮上，
+     进去就先显示哪一页；`reloadAll()` 会自动 click 它、把内容拉起来 ✓ -->
+      <button data-tab="qqlogin">QQ登录</button>
       <button data-tab="status">运行状态</button>
+    <!-- ⚠️ 2026-11-30 加：状态机总览（剧情 / 派活 / 提醒 / B站 / 记忆… 全在一页） -->
+    <button data-tab="machines">状态机</button>
       <!-- ⚠️⚠️ 2026-10-13 修（用户截图：「本机任务是空的」）：
            原来这里写的是 `<button onclick="window.open(...)">` —— 而 nav 里**任何 button**
            都会被那套"切标签页"的点击逻辑接管（它没有对应页面 ⇒ 主区域**一片空白** ✗）。
@@ -780,20 +819,48 @@
     </div>
   </section>
   <!-- ⚠️ 2026-10-19 加（用户要求）：工具调用入口 —— 长条卡片 + 累计/今日次数 -->
+  <!-- ⚠️ 2026-11-27 加（用户：「加一个定时任务页面，所有定时任务和参数都显示在那个页面，
+       并且可以手动修改和删除，放在功能组」） -->
+  <section id="tab-sched" class="hidden">
+    <div class="card">
+      <h2>定时任务</h2>
+      <div id="sched-sum" style="font-weight:800;font-size:16px;margin:10px 0 4px">—</div>
+      <p class="hint">
+        上半是<b>她自己排的</b>（提醒 / 关注进展 / 等某个人出现）—— 时间、内容、要不要 @ 都能直接改，也能删。
+        <br>下半是<b>系统固定节奏</b>（日常事件、群观察、说说…）—— 参数从配置现读，这里只做一览；要改去对应的页。
+        <br>⚠️ 改完<b>立刻生效</b>，不用重启。状态文件：<code id="sched-path">state/remind.json</code>
+      </p>
+      <div style="display:flex;gap:10px;align-items:center;margin:10px 0">
+        <button id="sched-refresh" style="padding:7px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);cursor:pointer;font-weight:700">刷新</button>
+        <button id="sched-clear-sent" style="padding:7px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);cursor:pointer;font-weight:700">清掉已发记录</button>
+        <span class="hint" id="sched-msg"></span>
+      </div>
+      <div id="sched-items" style="display:flex;flex-direction:column;gap:10px"></div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h2>系统固定节奏</h2>
+      <p class="hint">这一批由程序按配置跑，不是她排的；显示的是<b>现在生效的参数</b>。</p>
+      <div id="sched-system" style="display:flex;flex-direction:column;gap:6px;margin-top:8px"></div>
+    </div>
+  </section>
   <section id="tab-tools" class="hidden">
     <div class="card">
       <h2>工具调用</h2>
       <div id="tools-sum" style="font-weight:800;font-size:16px;margin:10px 0 4px">—</div>
       <p class="hint">
-        这里是<b>目前启用的所有工具</b>（她自己在<b>思考链</b>里写暗号 ⇒ 代码确定性地执行）。
+        这里是<b>目前启用的所有工具</b>（她自己决定要不要调，代码只负责执行）。
         后面两个数字：<b>累计</b>调用次数 / <b>今日</b>调用次数。
-        <br>⚠️ 工作模式关着的号，那 12 个「工作模式专用」工具不会显示。
+        <br>⚠️ <b>点一下任意一行就展开它的工具定义</b>（喂给模型的那段说明），改完点「保存」——
+        <b>下一轮请求就生效，不用重启</b>。「恢复默认」删掉你改的那份。
+        <br>⚠️ 清单本身是<b>从 <code>tools-fc.js</code> 的 <code>TOOLS</code> 自动派生</b>的：
+        加/删工具只改那一处，这一页跟着变（以前是手抄两份，早就漂移了）。
+        <br>⚠️ 工作模式专用的那 10 个不在 <code>TOOLS</code> 里（走 <code>private-work.js</code>）⇒ 只展示、改不了。
       </p>
             <div id="tools-list" style="display:flex;flex-direction:column;gap:8px;margin-top:12px"></div>
     </div>
   </section>
   <!-- ⚠️ 2026-11-11 加（用户要求）：思考链 —— 每条消息一个卡片，越新的越上面 -->
-  <section id="tab-think" class="hidden">
+  <section id="tab-think">
     <div class="card">
       <h2>思考链</h2>
       <div id="think-sum" style="font-weight:800;font-size:15px;margin:8px 0 2px">—</div>
@@ -1413,23 +1480,150 @@
               nAny +
               " 个全场景工具 ✓</div>"
             : "";
+        /* ⚠️⚠️ 2026-11-27 改（用户：「点一下那个工具卡片，展开对应那个工具的工具定义，
+           可以直接修改」）——
+           卡片改成**点开就展开**：上面一行照旧（名字 / 说明摘要 / 场景 / 次数），
+           下面展开区放完整定义（喂给模型的那段说明）+ 参数表 + 保存/恢复默认。
+           定义取自后端 `toolDefs()`（就是 `tools-fc.js` 的 TOOLS 本身）⇒ 和模型用的是同一份 ✓ */
+        const esc = (s) =>
+          String(s ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
         box.innerHTML =
           tip +
           list
           .map((x) => {
             const scope = x.scope === "work" ? "工作模式" : "全场景";
+            const summary = String(x.desc || "").slice(0, 90);
+            const badge = x.overridden
+              ? `<span style="margin-left:6px;font-size:11px;color:var(--warn);border:1px solid var(--warn);` +
+                `border-radius:6px;padding:0 5px">已改</span>`
+              : "";
+            const params = (x.params || []).length
+              ? `<div style="margin-top:10px;font-size:12px;color:var(--dim)">
+                   <b>参数</b>
+                   <table style="border-collapse:collapse;margin-top:4px;width:100%">
+                     <tr style="color:var(--dim2);text-align:left">
+                       <th style="padding:2px 8px 2px 0">键</th>
+                       <th style="padding:2px 8px 2px 0">类型</th>
+                       <th style="padding:2px 8px 2px 0">必填</th>
+                       <th style="padding:2px 0">说明</th>
+                     </tr>
+                     ${(x.params || [])
+                       .map(
+                         (p) =>
+                           `<tr><td style="padding:2px 8px 2px 0;font-family:ui-monospace,monospace">${esc(p.key)}</td>` +
+                           `<td style="padding:2px 8px 2px 0">${esc(p.type)}</td>` +
+                           `<td style="padding:2px 8px 2px 0">${p.required ? "是" : ""}</td>` +
+                           `<td style="padding:2px 0">${esc(p.desc)}</td></tr>`,
+                       )
+                       .join("")}
+                   </table>
+                 </div>`
+              : `<div style="margin-top:10px;font-size:12px;color:var(--dim2)">这个工具没有参数</div>`;
+            const editor = x.editable
+              ? `<div style="margin-top:10px">
+                   <div style="font-size:12px;color:var(--dim);margin-bottom:4px">
+                     <b>工具定义</b>（喂给模型的那段说明，改完下一轮就生效、不用重启）
+                     ${x.enName ? `<span style="color:var(--dim2)">· ${esc(x.enName)}</span>` : ""}
+                   </div>
+                   <textarea data-edit="${esc(x.name)}" spellcheck="false"
+                     style="width:100%;min-height:120px;box-sizing:border-box;font-size:12.5px;line-height:1.65;
+                     border:1px solid var(--line);border-radius:8px;padding:8px 10px;resize:vertical;background:var(--card2);color:var(--text);
+                     font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${esc(x.desc)}</textarea>
+                   <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+                     <button data-save="${esc(x.name)}" style="border:1px solid var(--accent-line);background:var(--accent-soft);color:var(--text);
+                       border-radius:8px;padding:5px 14px;cursor:pointer">保存</button>
+                     <button data-reset="${esc(x.name)}" style="border:1px solid var(--line);background:transparent;color:var(--text);
+                       border-radius:8px;padding:5px 14px;cursor:pointer">恢复默认</button>
+                     <span data-msg="${esc(x.name)}" style="font-size:12px;color:var(--ok)"></span>
+                   </div>
+                   <details style="margin-top:8px">
+                     <summary style="font-size:12px;color:var(--dim2);cursor:pointer">默认说明（源码里那份）</summary>
+                     <pre style="white-space:pre-wrap;font-size:11.5px;line-height:1.6;color:var(--dim);
+                       margin:6px 0 0">${esc(x.descDefault)}</pre>
+                   </details>
+                 </div>`
+              : `<div style="margin-top:10px;font-size:12px;color:var(--dim2)">
+                   这个工具走 <code>private-work.js</code> 那套状态机，不从 <code>tools-fc.js</code> 来
+                   ⇒ 这里只展示，改不了 ✓
+                 </div>`;
             return (
-              `<div style="display:flex;align-items:center;gap:12px;border:1px solid var(--line,#e3e8ef);` +
-              `border-radius:10px;padding:10px 14px;background:#fff">` +
-              `<div style="min-width:96px;font-weight:600">${x.name}</div>` +
-              `<div style="flex:1;color:#64748b;font-size:13px">${x.desc || ""}</div>` +
-              `<div style="min-width:64px;color:#94a3b8;font-size:12px">${scope}</div>` +
+              `<div style="border:1px solid var(--line);border-radius:10px;background:var(--card);overflow:hidden">` +
+              `<div data-head="1" style="display:flex;align-items:center;gap:12px;padding:10px 14px;cursor:pointer">` +
+              `<div style="min-width:96px;font-weight:600">${esc(x.name)}${badge}</div>` +
+              `<div style="flex:1;color:var(--dim);font-size:13px">${esc(summary)}${String(x.desc || "").length > 90 ? "…" : ""}</div>` +
+              `<div style="min-width:64px;color:var(--dim2);font-size:12px">${scope}</div>` +
               `<div style="min-width:92px;text-align:right;font-variant-numeric:tabular-nums">` +
-              `<b>${x.total}</b><span style="color:#94a3b8"> / ${x.today}</span></div>` +
+              `<b>${x.total}</b><span style="color:var(--dim2)"> / ${x.today}</span></div>` +
+              `<div style="color:var(--dim2);font-size:12px">▾</div>` +
+              `</div>` +
+              `<div data-body="1" style="display:none;padding:12px 14px;border-top:1px solid var(--line);background:var(--card2)">` +
+              editor +
+              params +
+              `</div>` +
               `</div>`
             );
           })
           .join("");
+        /* 点标题行展开/收起 */
+        box.querySelectorAll('[data-head]').forEach((head) => {
+          head.onclick = () => {
+            const body = head.nextElementSibling;
+            if (!body) return;
+            const open = body.style.display !== "none";
+            body.style.display = open ? "none" : "block";
+            const arrow = head.lastElementChild;
+            if (arrow) arrow.textContent = open ? "▾" : "▴";
+          };
+        });
+        /* 保存 / 恢复默认 */
+        const saveDef = async (cn, desc, msgEl) => {
+          try {
+            msgEl.textContent = "保存中…";
+            msgEl.style.color = "#94a3b8";
+            const curAcc2 = (() => {
+              try {
+                return localStorage.getItem("saki-account") || "";
+              } catch {
+                return "";
+              }
+            })();
+            const rr = await fetch("/api/tools/defs", {
+              method: "POST",
+              headers: Object.assign(
+                { "Content-Type": "application/json" },
+                curAcc2 ? { "x-saki-account": curAcc2 } : {},
+              ),
+              body: JSON.stringify({ cn, desc }),
+            });
+            const jj = await rr.json();
+            if (!jj.ok) throw new Error(jj.error || "保存失败");
+            msgEl.textContent = jj.restored ? "已恢复默认 ✓" : "已保存 ✓（下一轮生效）";
+            msgEl.style.color = "#16a34a";
+            setTimeout(() => renderTools(), 700);
+          } catch (e) {
+            msgEl.textContent = "失败：" + e.message;
+            msgEl.style.color = "#dc2626";
+          }
+        };
+        box.querySelectorAll("[data-save]").forEach((btn) => {
+          btn.onclick = () => {
+            const cn = btn.getAttribute("data-save");
+            const ta = box.querySelector(`textarea[data-edit="${cn}"]`);
+            const msg = box.querySelector(`[data-msg="${cn}"]`);
+            if (ta && msg) saveDef(cn, ta.value, msg);
+          };
+        });
+        box.querySelectorAll("[data-reset]").forEach((btn) => {
+          btn.onclick = () => {
+            const cn = btn.getAttribute("data-reset");
+            const msg = box.querySelector(`[data-msg="${cn}"]`);
+            if (msg) saveDef(cn, "", msg);
+          };
+        });
       } catch (e) {
         box.innerHTML = `<div class=hint>读不到：${e.message}</div>`;
       }
@@ -2065,11 +2259,44 @@
 
   <!-- 记忆（她记着的东西）—— 跟「知识库」分开：那边是资料，这边是记忆 -->
   <section id="tab-memory" class="hidden">
+    <!-- ⚠️ 2026-11-27 加（用户：「在记忆页面加一个可视化容量面板，全量和本地都做，
+         要能看清每个分类的比例」） -->
+    <div class="card" id="mem-capacity">
+      <h2>容量面板 <span class="hint" style="font-weight:400">（提示词吃掉了多少上下文）</span></h2>
+      <p class="hint">
+        两个罐子：<b>左 = 本地（极简提示词）</b>，<b>右 = 全量（知识库）</b>。
+        <br>罐里分层的长度 = 那一类占<b>整个提示词</b>的百分比；<b>液面总高</b> =
+        <b>最大占用量</b>占这套上下文上限的百分比 —— 层里已经包含<b>工具定义</b>、
+        <b>历史消息 + 动态段</b>（群聊记录 / 状态 / 时间 / 识图 / 转发 / 记忆…）、
+        <b>输出预留</b>（maxTokens），不是只算静态字数。
+        <br>鼠标停在某一层上看明细（含该类的文件级明细）。
+        <br>⚠️ 两套上限都是<b>现读的</b>：本地取 llama-server 的 <code>n_ctx</code>（当前 <code>-c</code> 开的值，
+        旁边另标模型原生长度）；全量取云端 <code>/v1/models</code> 里的 <code>context_window</code> ——
+        那家没给就显示「未提供」，不猜。
+      </p>
+      <!-- ⚠️ 2026-11-27 加：把「这次算的是哪个号」写在面板上 ——
+           用户报过「爱音那页还是 saki 的数」，而接口层已经查过是对的（带号头 17,914 / 不带 33,739）。
+           有这个标签就能一眼分清是「拿错号」还是「页面没刷新」✓ -->
+      <div class="hint" id="cap-who" style="margin-top:8px;font-weight:600"></div>
+      <div id="cap-lite" style="margin-top:10px"></div>
+      <div id="cap-full" style="margin-top:14px"></div>
+      <div id="cap-tip" style="position:fixed;display:none;z-index:99;padding:8px 10px;border-radius:8px;background:var(--card);border:1px solid var(--line);box-shadow:0 6px 20px rgba(0,0,0,.25);font-size:12px;pointer-events:none;max-width:280px"></div>
+    </div>
     <div class="card">
       <h2>记忆 · 她记着的东西</h2>
       <p class="hint">
-        <b>所有「她攒下来的记忆」都在这一页</b>：群记忆、你的事、学过的短知识、私聊记忆。
+        <b>所有「她攒下来的记忆」都在这一页</b>：群记忆、你的事、学过的短知识、私聊记忆、她的日记。
         服务器资料 / 人设 / 动画库在「知识库」那一页。点一行就打开，改完保存立即生效（不用重启）。
+      </p>
+      <p class="hint" style="margin-top:6px">
+        <b>「你和主人之间的大事」是永久保存的</b> —— 一条都不删、也不压缩。
+        每轮只把<b>最近 3,000 字</b>拼进提示词；更早的她自己想起来时会用工具
+        <code>翻记忆</code> 现查，所以记得再多也不会撑爆上下文。
+      </p>
+      <p class="hint" style="margin-top:6px">
+        <b>「她对他的印象」是自动归纳的</b>：从那些往事里总结出你的作息、做事方式、
+        在意的点和说话风格，一天最多重写一次，拼在提示词里往事那段的最上面。
+        这一段只读 —— 想改就直接改上面的往事，归纳会跟着变。
       </p>
       <p class="hint" style="margin-top:6px">
         ⚠️ 这里写的每一条她都会当成<b>真事</b>；写错了，她就会照着错的答。
@@ -2110,7 +2337,7 @@
         <tr><th>内容</th><th>放哪</th></tr>
         <tr><td>它<b>自己</b>是什么、会干什么（比如「你会自己发说说」）</td><td><b>persona.md</b>（人设）</td></tr>
         <tr><td>服务器的事：进服、排障、规则、存档、价格</td><td><b>hzymtr-server.md</b></td></tr>
-        <tr><td><b>群友是谁</b>、什么性格、群里发生过什么（比如「luomosan 上初三，压力大」）</td><td><b>group-memory.md</b>（群资料库）</td></tr>
+        <tr><td><b>群友是谁</b>、什么性格、群里发生过什么（比如「luomosan 上初三，压力大」）</td><td><b>knowledge/groups/&lt;群号&gt;.md</b>（每个群一份，自动维护 —— 不跨群）</td></tr>
         <tr><td>二次元作品、乐队、角色</td><td><b>knowledge/anime/&lt;库名&gt;.md</b>（⚠️ 由人设的 <span class="mono">anime.works</span> 决定读哪几个 —— 见「人设」页）</td></tr>
         <tr><td>群里临时教的一句话（「记住：…」）</td><td><b>learned.md</b>（自动维护，这里只读）</td></tr>
       </table>
@@ -3108,7 +3335,7 @@ mygo
     </div>
   </section>
 
-  <section id="tab-qqlogin">
+  <section id="tab-qqlogin" class="hidden">
     <div class="card">
       <h2>QQ 登录状态</h2>
       <p class="hint">
@@ -3213,6 +3440,28 @@ mygo
       <p class="hint" id="cleanup-msg" style="margin-top:10px"></p>
     </div>
   </section>
+
+<!-- ⚠️ 2026-11-30 加（用户：「加一个状态机页，显示 bot 所有状态机的数据，
+     界面尽量结合数据类别做的好看一点」）——
+  她身上所有「有阶段 / 有队列 / 有计时」的东西：剧情走到第几段、派活在排队还是在跑、
+  提醒几点提、B站今天评了几条、故事线存了多少、余额还剩多少…
+  ⚠️ 纯只读，刷新随便点；数据全部来自 /api/machines（提炼逻辑在 src/state-machines.js） -->
+<section id="tab-machines" class="hidden">
+  <div class="card">
+    <h2>状态机总览</h2>
+    <p class="hint">
+      她身上所有<b>有阶段 / 有队列 / 有计时</b>的东西都在这——<b>谁在跑、卡在哪一步、下一次什么时候动</b>。<br>
+      ⚠️ 这一页是<b>只读</b>的，随便刷新；左边色条 = 状态（<span class="mch-legend l-ok">绿 正常</span>
+      <span class="mch-legend l-live">蓝 进行中</span> <span class="mch-legend l-warn">黄 要留意</span>
+      <span class="mch-legend l-err">红 出问题</span> <span class="mch-legend l-idle">灰 空闲</span>）。
+    </p>
+    <div class="btns">
+      <button class="ghost" onclick="loadMachines()">刷新</button>
+      <span class="msg" id="machines-msg"></span>
+    </div>
+  </div>
+  <div id="machines-body"></div>
+</section>
 </div>
 
 <script>
@@ -4773,6 +5022,70 @@ function flash(el, ok, text) {
   if (ok === true) setTimeout(() => { el.className = 'msg'; }, 5000);
 }
 
+/* ── 状态机页（2026-11-30）─────────────────────────────
+ * ⚠️ 只渲染、不做任何判断：tone 是后端给的（ok/live/warn/err/idle），
+ *    这里只负责把它变成左边那条色条 + 徽章颜色。
+ */
+const MCH_TONE = { ok: 't-ok', live: 't-live', warn: 't-warn', err: 't-err' };
+function mchEsc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+async function loadMachines() {
+  const body = $('machines-body');
+  const msg = $('machines-msg');
+  if (!body) return;
+  if (msg) msg.textContent = '加载中…';
+  try {
+    const r = await fetch('/api/machines');
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    renderMachines(j);
+    if (msg) msg.textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN');
+  } catch (e) {
+    if (msg) msg.textContent = '加载失败：' + (e && e.message ? e.message : e);
+  }
+}
+function renderMachines(d) {
+  const body = $('machines-body');
+  if (!body) return;
+  body.innerHTML = '';
+  const groups = (d && d.groups) || [];
+  if (!groups.length) {
+    body.innerHTML = '<div class="card"><div class="mch-empty">没有任何状态数据（state 目录可能不对）</div></div>';
+    return;
+  }
+  for (const g of groups) {
+    const sec = document.createElement('div');
+    sec.className = 'mch-sec';
+    sec.innerHTML =
+      '<h3>' + mchEsc(g.title) + '</h3>' + (g.hint ? '<span class="mch-hint">' + mchEsc(g.hint) + '</span>' : '');
+    body.appendChild(sec);
+    const wrap = document.createElement('div');
+    wrap.className = 'mch-cards';
+    for (const c of g.cards || []) {
+      const cb = document.createElement('div');
+      cb.className = 'mch-card ' + (MCH_TONE[c.tone] || '') + (c.w === 2 ? ' span2' : '');
+      let h =
+        '<div class="mch-head"><span class="mch-name">' + mchEsc(c.label) + '</span>' +
+        (c.badge ? '<span class="mch-badge">' + mchEsc(c.badge) + '</span>' : '') +
+        '</div>';
+      if ((c.rows || []).length) {
+        h += '<div class="mch-rows">';
+        for (const r of c.rows) {
+          h += '<span class="mch-k">' + mchEsc(r[0]) + '</span><span class="mch-v">' + mchEsc(r[1]) + '</span>';
+        }
+        h += '</div>';
+      }
+      if (c.note) h += '<div class="mch-note">' + mchEsc(c.note) + '</div>';
+      cb.innerHTML = h;
+      wrap.appendChild(cb);
+    }
+    body.appendChild(wrap);
+  }
+}
+
 function lines(str) {
   return String(str || '').split('\n').map(s => s.trim()).filter(Boolean);
 }
@@ -4787,16 +5100,17 @@ document.querySelectorAll('nav button').forEach(b => {
     //     2026-10-15 加「B站分享」时**又漏了一次** —— `bili` 没加进这个数组 ⇒
     //     点过去是一片空白（连卡片都不显示，因为它的 section 一直挂着 `hidden`）✗
     //     ⇒ 现在有一条套件断言**自动对账**（`test/webui.js`：每个 `data-tab` 都得在这个数组里）✓）
-    ['model','groups','faces','knowledge','memory','persona','qzone','life','bili','biliPub','biliCmt','voice','quest','groupcfg','affinity','workmode','tools','think','qqlogin','status','about','accounts'].forEach(t => {
+    ['model','groups','faces','knowledge','memory','persona','qzone','life','bili','biliPub','biliCmt','voice','quest','groupcfg','affinity','workmode','sched','tools','think','qqlogin','status','machines','about','accounts'].forEach(t => {
       const el = $('tab-' + t);
       if (el) el.classList.toggle('hidden', t !== b.dataset.tab);
     });
     if (b.dataset.tab === 'knowledge') loadKnowledge();
-    if (b.dataset.tab === 'memory') loadMemory();
+    if (b.dataset.tab === 'memory') { loadMemory(); renderCapacity(); }
     if (b.dataset.tab === 'persona') personaRefresh();
     if (b.dataset.tab === 'faces') renderFaces();
     if (b.dataset.tab === 'groups') { loadGroupRespond(); fillStrictForGroup(); }
-    if (b.dataset.tab === 'qzone') renderQzone();
+    if (b.dataset.tab === 'machines') loadMachines();
+        if (b.dataset.tab === 'qzone') renderQzone();
     if (b.dataset.tab === 'life') renderLife();
     // ⚠️ 2026-10-15 加：B 站分享那一页
     if (b.dataset.tab === 'bili') renderBili();
@@ -4818,6 +5132,8 @@ document.querySelectorAll('nav button').forEach(b => {
     // ⚠️ 2026-10-14：工作模式自己一页（两个开关也搬到它顶上了）
     if (b.dataset.tab === 'workmode') renderWorkMode();
     if (b.dataset.tab === 'tools') renderTools();
+    // ⚠️ 2026-11-27：定时任务页
+    if (b.dataset.tab === 'sched') renderSched();
     // ⚠️ 2026-11-11：思考链页 —— 进去才加载 + 连 SSE（不进去不占连接）
     if (b.dataset.tab === 'think') window.startThink && window.startThink();
   };
@@ -9038,8 +9354,11 @@ async function loadMemory() {
   MEM_SECTIONS = r.sections || [];
   // 她已经认识的人（只读聚合视图：数据就是上面那几份群记忆里的「群友」）
   const rec = r.recognize || [];
-  // 最近发生的事：从各群记忆的「大事」汇总（`recent-events.md` 那份没人自动写，所以是空的）
-  const recent = r.recent || { items: [], handwritten: false };
+  /* ⚠️ 2026-11-28 **「最近发生的事」这张卡整张删掉了**（用户：「把 webui 的这个也删掉，
+   *   和前面功能重复了」）—— 它的数据就是各群记忆的「大事」，而上面各群资料库那张卡
+   *   已经能看到一遍 ⇒ 纯重复展示 ✗
+   *   ⚠️ **她的提示词里那段还在**（lite 走 `recentEventsBlock()`，全量走
+   *      「这个群最近发生的事」），只是这个页面不再单独列一遍 ✓ */
   box.innerHTML = MEM_SECTIONS.map((s) => `
     <div class="card">
       <h2>${esc(s.title)} <span class="pill">${s.items.length}</span></h2>
@@ -9056,24 +9375,7 @@ async function loadMemory() {
             <td><button class="ghost" onclick="openMemory('${esc(it.name)}','${esc(it.seg || '')}',this)">${it.readonly ? '查看' : '打开'}</button></td>
           </tr>`).join('')}
       </table>
-    </div>`).join('') + (recent.items.length ? `
-    <div class="card">
-      <h2>最近发生的事 <span class="pill">${recent.items.length}</span></h2>
-      <p class="hint">
-        从各群记忆的「大事」汇总出来的（只读）——
-        这些是群观察每批**真正写下来**的事。⚠️ 以前这里显示的是 recent-events.md，
-        但那个文件**没有任何代码在写**（文件头那句「用记住工具追加」早就过时了）⇒ 永远空。
-        ${recent.handwritten ? '你自己手写的那份里也有内容。' : ''}
-      </p>
-      <table class="tbl">
-        <tr><th>发生了什么</th><th>来源</th></tr>
-        ${recent.items.map((x) => `
-          <tr><td>${esc(x.text)}</td><td class="mono">${esc(x.from)}</td></tr>`).join('')}
-      </table>
-      <div class="btns" style="margin:8px 0 0">
-        <button class="ghost" onclick="openMemory('recent-events.md','',this)">打开 recent-events.md（你手写的那份）</button>
-      </div>
-    </div>` : '') + (rec.length ? `
+    </div>`).join('') + (rec.length ? `
     <div class="card">
       <h2>认识 <span class="pill">${rec.length}</span></h2>
       <p class="hint">
@@ -9985,6 +10287,725 @@ async function personaDraftSave() {
   await personaOpen(id);
   pjShow($('msg-p'), true, `✅ 新人设「${id}」建好了 —— 上面就是它，可以逐节改；要启用就点「切到这个」`);
 }
+
+/* ⚠️⚠️ 2026-11-27 加（用户：「加一个定时任务页面，所有定时任务和参数都显示在那个页面，
+   并且可以手动修改和删除，放在功能组」）——
+   上面那半张是她自己排的（可改可删），下面那半张是系统固定节奏（只读一览）。 */
+
+/** 毫秒 → <input type="datetime-local"> 能用的本地时间串 */
+function schedLocalInput(ms) {
+  const d = new Date(Number(ms) || 0);
+  if (!d.getTime()) return '';
+  const p2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}T${p2(d.getHours())}:${p2(d.getMinutes())}`;
+}
+
+function schedWhenText(it) {
+  if (it.trigger === 'appear') {
+    return `等 ${it.watchFor?.name || it.watchFor?.uid || '?'} 冒头`;
+  }
+  const d = new Date(Number(it.at) || 0);
+  if (!d.getTime()) return '（没时间）';
+  const p2 = (n) => String(n).padStart(2, '0');
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}/${d.getDate()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+async function schedPost(url, body) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  return await r.json().catch(() => ({}));
+}
+
+async function renderSched() {
+  const box = $('sched-items');
+  const sysBox = $('sched-system');
+  const sum = $('sched-sum');
+  const msg = $('sched-msg');
+  if (!box) return;
+  box.textContent = '读取中…';
+  let j = {};
+  try {
+    const r = await fetch('/api/sched/list');
+    j = await r.json();
+  } catch (e) {
+    box.textContent = '读取失败：' + e.message;
+    return;
+  }
+  if (!j.ok) {
+    box.textContent = '读取失败：' + (j.error || '未知错误');
+    return;
+  }
+  if ($('sched-path')) $('sched-path').textContent = j.path || 'state/remind.json';
+  const items = Array.isArray(j.items) ? j.items : [];
+  /* ⚠️⚠️ 2026-11-27 改（用户截图：「为什么这么多？实际上都是空的吧，然后参数没看到显示，
+     也不能编辑」）——
+     原来把「已发」和「待发」混在一起平铺，九条历史记录占满整页、看着像九条空任务 ✗
+     ⇒ 分成两组：**待发**（可改可删，参数全显示）+ **已发**（折叠起来，只读但参数照显示）✓ */
+  const live = items.filter((x) => !x.sentAt);
+  const done = items.filter((x) => x.sentAt);
+  if (sum) sum.textContent = `挂着 ${live.length} 条 · 已发历史 ${done.length} 条`;
+  if (msg) msg.textContent = '';
+
+  const badge = (txt, kind) => {
+    const s = document.createElement('span');
+    s.textContent = txt;
+    const color =
+      kind === 'ok' ? 'var(--ok)' : kind === 'bad' ? 'var(--err)' : 'var(--dim)';
+    s.style.cssText =
+      'padding:1px 8px;border-radius:999px;font-weight:700;font-size:11px;border:1px solid ' +
+      color + ';color:' + color;
+    return s;
+  };
+  const tag = (txt) => {
+    const s = document.createElement('span');
+    s.textContent = txt;
+    s.style.cssText = 'font-size:11px;color:var(--dim)';
+    return s;
+  };
+
+  /** 一条的头部：徽标 + 关键参数（时间 / 等谁 / 群 / @） */
+  function headOf(it) {
+    const top = document.createElement('div');
+    top.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+    top.appendChild(badge(it.sentAt ? '已发' : '待发', it.sentAt ? 'bad' : 'ok'));
+    top.appendChild(badge(it.kind === 'watch' ? '关注进展' : '提醒', 'dim'));
+    if (it.trigger === 'appear') top.appendChild(badge('等人冒头', 'dim'));
+    top.appendChild(tag('#' + it.id));
+    if (it.trigger === 'appear') {
+      top.appendChild(tag('等 ' + (it.watchFor?.name || it.watchFor?.uid || '?') + ' 说话'));
+    } else {
+      top.appendChild(tag((it.sentAt ? '发出于 ' : '') + schedWhenText(it)));
+    }
+    if (it.groupId) top.appendChild(tag('群 ' + it.groupId));
+    top.appendChild(tag(it.mention === false ? '不 @ 人' : '会 @ 他'));
+    if (it.until) top.appendChild(tag('期限到 ' + schedWhenText({ at: it.until })));
+    return top;
+  }
+
+  box.textContent = '';
+  if (!items.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = '还没有任何任务 —— 她在聊天里调「提醒」工具才会出现。';
+    box.appendChild(empty);
+  }
+
+  // ── ① 待发（可编辑）──
+  if (live.length) {
+    const h = document.createElement('div');
+    h.style.cssText = 'font-weight:800;font-size:14px;margin:2px 0 2px';
+    h.textContent = '待发（' + live.length + ' 条）';
+    box.appendChild(h);
+  }
+  live.forEach((it) => {
+    const row = document.createElement('div');
+    row.style.cssText =
+      'border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--card2);display:flex;flex-direction:column;gap:8px';
+    row.appendChild(headOf(it));
+
+    const ctrls = document.createElement('div');
+    ctrls.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+
+    let timeInput = null;
+    if (it.trigger !== 'appear') {
+      timeInput = document.createElement('input');
+      timeInput.type = 'datetime-local';
+      timeInput.value = schedLocalInput(it.at);
+      timeInput.style.cssText =
+        'padding:5px 8px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text)';
+      ctrls.appendChild(timeInput);
+    }
+
+    const whatInput = document.createElement('input');
+    whatInput.type = 'text';
+    whatInput.value = it.what;
+    whatInput.style.cssText =
+      'flex:1;min-width:220px;padding:5px 8px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text)';
+    ctrls.appendChild(whatInput);
+
+    const atLabel = document.createElement('label');
+    atLabel.style.cssText = 'display:flex;gap:4px;align-items:center;font-size:12px;color:var(--dim)';
+    const atBox = document.createElement('input');
+    atBox.type = 'checkbox';
+    atBox.checked = it.mention !== false;
+    atLabel.appendChild(atBox);
+    atLabel.appendChild(document.createTextNode('到点 @ 他'));
+    ctrls.appendChild(atLabel);
+
+    const save = document.createElement('button');
+    save.textContent = '保存';
+    save.style.cssText =
+      'padding:5px 12px;border-radius:8px;border:1px solid var(--accent-line);background:var(--accent-soft);color:var(--text);cursor:pointer;font-weight:700';
+    save.onclick = async () => {
+      const body = { id: it.id, what: whatInput.value, mention: atBox.checked };
+      if (timeInput && timeInput.value) {
+        const t = new Date(timeInput.value).getTime();
+        if (!Number.isFinite(t) || t <= 0) {
+          if (msg) msg.textContent = '⚠️ 时间填得不对';
+          return;
+        }
+        body.at = t;
+      }
+      const r = await schedPost('/api/sched/update', body);
+      if (msg) msg.textContent = r.ok ? '✅ 改好了' : '⚠️ ' + (r.reason || r.error || '没改成');
+      await renderSched();
+    };
+    ctrls.appendChild(save);
+
+    const del = document.createElement('button');
+    del.textContent = '删除';
+    del.style.cssText =
+      'padding:5px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--err);cursor:pointer;font-weight:700';
+    del.onclick = async () => {
+      if (!confirm('确定删掉这条？删了就真的不会再提醒了')) return;
+      const r = await schedPost('/api/sched/delete', { id: it.id });
+      if (msg) msg.textContent = r.ok ? '✅ 删掉了' : '⚠️ ' + (r.error || '没删掉');
+      await renderSched();
+    };
+    ctrls.appendChild(del);
+    row.appendChild(ctrls);
+    box.appendChild(row);
+  });
+
+  // ── ② 已发历史（折叠，只读；参数照样显示）──
+  if (done.length) {
+    const det = document.createElement('details');
+    det.style.cssText = 'margin-top:10px';
+    const sm = document.createElement('summary');
+    sm.textContent = '已发记录（' + done.length + ' 条，点开看参数）';
+    sm.style.cssText = 'cursor:pointer;font-weight:800;font-size:14px;color:var(--dim)';
+    det.appendChild(sm);
+    done.forEach((it) => {
+      const row = document.createElement('div');
+      row.style.cssText =
+        'border:1px solid var(--line);border-radius:10px;padding:8px 12px;background:var(--card2);display:flex;flex-direction:column;gap:6px;margin-top:8px;opacity:.85';
+      row.appendChild(headOf(it));
+      const w = document.createElement('div');
+      w.style.cssText = 'font-size:13px;word-break:break-word';
+      w.textContent = it.what;
+      row.appendChild(w);
+      det.appendChild(row);
+    });
+    box.appendChild(det);
+  }
+
+  // 系统固定节奏
+  if (sysBox) {
+    sysBox.textContent = '';
+    const list = Array.isArray(j.system) ? j.system : [];
+    list.forEach((s) => {
+      const d = document.createElement('div');
+      d.style.cssText =
+        'display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;border-bottom:1px dashed var(--line);padding:6px 0';
+      const name = document.createElement('b');
+      name.textContent = s.name;
+      name.style.cssText = 'min-width:190px;' + (s.on ? '' : 'opacity:.5');
+      d.appendChild(name);
+      const when = document.createElement('span');
+      when.textContent = s.when;
+      when.style.cssText = 'font-size:13px';
+      d.appendChild(when);
+      if (!s.on) {
+        const off = document.createElement('span');
+        off.textContent = '（关着）';
+        off.style.cssText = 'color:var(--err);font-weight:700;font-size:12px';
+        d.appendChild(off);
+      }
+      const hint = document.createElement('span');
+      hint.textContent = s.hint || '';
+      hint.style.cssText = 'font-size:12px;color:var(--dim)';
+      d.appendChild(hint);
+      sysBox.appendChild(d);
+    });
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const btn = $('sched-refresh');
+  if (btn) btn.onclick = () => renderSched();
+  /* ⚠️ 2026-11-27：清掉已发历史（用户：「为什么这么多？实际上都是空的吧」）——
+     只删发过的，挂着的一条不动 ✓ */
+  const clr = $('sched-clear-sent');
+  if (clr) clr.onclick = async () => {
+    if (!confirm('清掉所有「已发记录」？挂着的提醒不受影响')) return;
+    const r = await schedPost('/api/sched/clear-sent', {});
+    const msg = $('sched-msg');
+    if (msg) msg.textContent = r.ok ? '✅ 清掉了 ' + (r.removed || 0) + ' 条' : '⚠️ ' + (r.error || '没清掉');
+    await renderSched();
+  };
+});
+
+
+/* ⚠️ 2026-11-27 加：记忆页「容量面板」—— 按分类画横条，看清每块占多少 */
+/* ⚠️ 2026-11-27 改（用户：「做两个真实 3D 的透明储罐模型用来表示容量」+「鼠标悬停显示那一分块的详细情况」）——
+   两个罐子（本地 / 全量），罐内按分类从底往上堆，液面高度 = 占比；鼠标悬停看那一块的明细。
+   纯 SVG 画的圆柱（顶部椭圆高光 + 侧面渐变 + 底部弧），不引任何 3D 库 ✓ */
+function tankColor(g) {
+  /* 颜色按「大类」（后端给的 group），不是按文件 kind —— 界面上只画这几层 */
+  var m = {
+    人设: '#7c9cff',
+    群记忆: '#e0a23a',
+    口癖库: '#8f6cf0',
+    服务器: '#4f8ef7',
+    人际: '#3fb6a8',
+    动画: '#ef8fb5',
+    工具定义: '#d96ea8',
+    历史消息: '#6fb7a8',
+    输出预留: '#c8a165',
+    '其它': '#8a94a6',
+  };
+  return m[g] || '#8a94a6';
+}
+
+/** 按**大类**聚合成罐子里的液层（文件级明细挂到 files 里给 tooltip 用）
+ *  ⚠️ 口径是 **token**（`tok`），不是字数 —— 工具定义 / 历史 / 输出预留没有字数，
+ *     而且字数和 token 的比例因内容差很多（中文 vs 英文 JSON）✗ */
+function tankLayers(parts, totalTok) {
+  var by = {};
+  var order = [];
+  (parts || []).forEach(function (it) {
+    var t = Number(it.tok || 0);
+    if (!t) return;
+    var g = it.group || '其它';
+    if (!by[g]) {
+      by[g] = { name: g, kind: g, tok: 0, chars: 0, files: [] };
+      order.push(g);
+    }
+    by[g].tok += t;
+    by[g].chars += Number(it.chars || 0);
+    by[g].files.push(
+      it.name + '　' + t.toLocaleString() + ' token' + (it.chars ? '（' + it.chars.toLocaleString() + ' 字）' : '')
+    );
+  });
+  var arr = order.map(function (g) {
+    var x = by[g];
+    x.pct = totalTok > 0 ? (x.tok / totalTok) * 100 : 0;
+    return x;
+  });
+  /* 太小的（<2%）并进「其它」，免得液层细成一条线看不清；明细留给悬停 */
+  var big = [];
+  var small = 0;
+  var smallTok = 0;
+  var smallNames = [];
+  arr.forEach(function (x) {
+    if (x.pct < 2) {
+      small += x.chars;
+      smallTok += x.tok;
+      smallNames = smallNames.concat(x.files);
+      return;
+    }
+    big.push(x);
+  });
+  if (smallTok > 0) {
+    big.push({
+      name: '其它（小项合并）',
+      kind: '其它',
+      chars: small,
+      tok: smallTok,
+      pct: totalTok > 0 ? (smallTok / totalTok) * 100 : 0,
+      files: smallNames,
+    });
+  }
+  big.sort(function (a, b) {
+    return b.tok - a.tok;
+  });
+  return big;
+}
+
+/** 一组 part 的 token 总和 —— 罐内各层加起来应该等于它（= 输入峰值 + 输出预留） */
+function sumTok(parts) {
+  return (parts || []).reduce(function (n, p) {
+    return n + Number(p.tok || 0);
+  }, 0);
+}
+
+/** 画一个**透明圆柱储罐**（viewBox 210x336）：
+ *  · 液面是一层层椭圆弧（不是横条）—— 这是"圆柱"和"方块"的分水岭
+ *  · 侧面用「左暗→中间高光→右暗」的渐变盖在液体上，圆柱才有体积
+ *  · 玻璃：外壁描边 + 顶部开口双椭圆 + 竖向高光条 + 地面投影
+ *  · fillPct = 已用量占该套上下文上限的百分比（液面高度就是它）
+ *  ⚠️ 所有装饰层都要 `pointer-events="none"`，否则它们盖在液层上、
+ *     悬停拿到的是装饰元素、`data-i` 取不到 ⇒ 明细弹不出来 ✗ */
+function tankSvg(layers, fillPct) {
+  /* 比例特意做得"敦实"（直径:高 ≈ 1:1.8）—— 太细长就像试管，不像储罐 */
+  var W = 230, H = 346;
+  var cx = 115, rx = 62, ry = 15;
+  var topY = 46, botY = 274;
+  var inner = botY - topY;
+  var uid = 'tk' + Math.random().toString(36).slice(2, 8);
+  var fill = Math.max(0, Math.min(100, Number(fillPct) || 0));
+  var body =
+    'M' + (cx - rx) + ' ' + topY +
+    ' v' + inner +
+    ' a' + rx + ' ' + ry + ' 0 0 0 ' + (rx * 2) + ' 0' +
+    ' v-' + inner + ' z';
+  var s = [];
+  s.push('<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" style="overflow:visible;display:block">');
+  s.push('<defs>');
+  s.push('<clipPath id="c' + uid + '"><path d="' + body + '"/></clipPath>');
+  s.push(
+    '<linearGradient id="sh' + uid + '" x1="0" y1="0" x2="1" y2="0">' +
+      '<stop offset="0" stop-color="#000" stop-opacity="0.32"/>' +
+      '<stop offset="0.14" stop-color="#000" stop-opacity="0.04"/>' +
+      '<stop offset="0.30" stop-color="#fff" stop-opacity="0.18"/>' +
+      '<stop offset="0.46" stop-color="#fff" stop-opacity="0.03"/>' +
+      '<stop offset="0.78" stop-color="#000" stop-opacity="0.12"/>' +
+      '<stop offset="1" stop-color="#000" stop-opacity="0.36"/>' +
+      '</linearGradient>'
+  );
+  s.push(
+    '<linearGradient id="hl' + uid + '" x1="0" y1="0" x2="1" y2="0">' +
+      '<stop offset="0" stop-color="#fff" stop-opacity="0"/>' +
+      '<stop offset="0.5" stop-color="#fff" stop-opacity="0.40"/>' +
+      '<stop offset="1" stop-color="#fff" stop-opacity="0"/>' +
+      '</linearGradient>'
+  );
+  s.push(
+    '<radialGradient id="bs' + uid + '">' +
+      '<stop offset="0" stop-color="#000" stop-opacity="0.42"/>' +
+      '<stop offset="1" stop-color="#000" stop-opacity="0"/>' +
+      '</radialGradient>'
+  );
+  s.push('</defs>');
+
+  // 地面投影
+  s.push('<ellipse cx="' + cx + '" cy="' + (botY + 14) + '" rx="' + (rx + 18) + '" ry="11" fill="url(#bs' + uid + ')" pointer-events="none"/>');
+  // 罐底（后排椭圆）
+  s.push('<ellipse cx="' + cx + '" cy="' + botY + '" rx="' + rx + '" ry="' + ry + '" fill="#0b1220" fill-opacity="0.55" stroke="#9fb4d8" stroke-opacity="0.32" pointer-events="none"/>');
+
+  // ── 液体：每层都当成一个**真圆柱切片**来画 ──
+  /* ⚠️⚠️ 2026-11-27 改（用户：「把里面的液体改成真实的圆柱体，现在还是画出来的矩形模拟液体」）——
+   *   原来是 `<rect>` 撑满宽度 + 一道下半椭圆当"亮边"⇒ 肉眼就是**分层色块**（矩形）✗
+   *   现在一层 = **侧面 + 顶面椭圆**两块：
+   *     · 侧面：上边界前缘弧 → 右边线 → 下边界前缘弧 → 左边线（闭合）—— 圆柱正视图
+   *     · 顶面：**完整椭圆**（柱截面）
+   *   ⚠️ 关键是**绘制顺序从底往上一层压一层**：上层后画，正好盖住下层椭圆的上半圈 ⇒
+   *      下层只露出前缘那半条弧 —— 这就是"一摞圆柱"该有的遮挡关系 ✓
+   *      最上面那层的椭圆整圈可见 = 液面。
+   */
+  var totalH = (inner * fill) / 100;
+  var acc = 0;
+  s.push('<g clip-path="url(#c' + uid + ')">');
+  // 罐子**后壁**（透过液体能隐约看到后面那条弧 —— 透明罐的关键线索）
+  s.push(
+    '<ellipse cx="' + cx + '" cy="' + botY + '" rx="' + rx + '" ry="' + ry +
+      '" fill="none" stroke="#ffffff" stroke-opacity="0.12" pointer-events="none"/>',
+  );
+  layers.forEach(function (L, idx) {
+    var h = (L.pct / 100) * totalH;
+    if (h < 1) h = 1;
+    var yTop = botY - acc - h;
+    var yBot = botY - acc;
+    var col = tankColor(L.kind);
+    // ① 侧面（圆柱正视图的轮廓：上下各一条前缘弧 + 两条竖直母线）
+    s.push(
+      '<path d="M' + (cx - rx) + ' ' + yTop.toFixed(2) +
+        ' A' + rx + ' ' + ry + ' 0 0 0 ' + (cx + rx) + ' ' + yTop.toFixed(2) +
+        ' L' + (cx + rx) + ' ' + yBot.toFixed(2) +
+        ' A' + rx + ' ' + ry + ' 0 0 1 ' + (cx - rx) + ' ' + yBot.toFixed(2) +
+        ' Z" fill="' + col + '" data-i="' + idx + '"/>',
+    );
+    // ② 这层的**顶面**：完整椭圆 = 柱截面（上层会盖住它上半圈）
+    s.push(
+      '<ellipse cx="' + cx + '" cy="' + yTop.toFixed(2) + '" rx="' + rx + '" ry="' + ry +
+        '" fill="' + col + '" data-i="' + idx + '"/>',
+    );
+    // ③ 顶面反光（不是纯色块，才有"液面"的液体感）
+    s.push(
+      '<ellipse cx="' + cx + '" cy="' + yTop.toFixed(2) + '" rx="' + rx + '" ry="' + ry +
+        '" fill="#ffffff" fill-opacity="0.14" data-i="' + idx + '"/>',
+    );
+    acc += h;
+  });
+  s.push('</g>');
+
+  // 侧面明暗（盖在液体上 ⇒ 圆柱的曲面才有起伏）
+  s.push('<path d="' + body + '" fill="url(#sh' + uid + ')" pointer-events="none"/>');
+
+  // 最上层液面：整圈椭圆 + 一圈高光边（真实的液面就是这样）
+  if (totalH > 0.5) {
+    var ly = botY - totalH;
+    s.push('<ellipse cx="' + cx + '" cy="' + ly.toFixed(2) + '" rx="' + rx + '" ry="' + ry +
+      '" fill="#ffffff" fill-opacity="0.20" stroke="#ffffff" stroke-opacity="0.28" pointer-events="none"/>');
+    s.push('<ellipse cx="' + cx + '" cy="' + ly.toFixed(2) + '" rx="' + (rx - 12) + '" ry="' + (ry - 5) +
+      '" fill="#ffffff" fill-opacity="0.10" pointer-events="none"/>');
+  }
+  // 罐底内壁（透过液体看到的那一圈弧 —— 没有它液体就像"贴"在罐底上）
+  s.push('<ellipse cx="' + cx + '" cy="' + botY + '" rx="' + (rx - 2) + '" ry="' + (ry - 1) +
+    '" fill="none" stroke="#ffffff" stroke-opacity="0.18" pointer-events="none"/>');
+
+  // 玻璃外壁
+  s.push('<path d="' + body + '" fill="#ffffff" fill-opacity="0.04" stroke="#b9c9e6" stroke-opacity="0.5" pointer-events="none"/>');
+  // 顶部开口：外圈 + 内圈（两层才有玻璃厚度）
+  s.push('<ellipse cx="' + cx + '" cy="' + topY + '" rx="' + rx + '" ry="' + ry +
+    '" fill="#cfdcf2" fill-opacity="0.12" stroke="#b9c9e6" stroke-opacity="0.55" pointer-events="none"/>');
+  s.push('<ellipse cx="' + cx + '" cy="' + topY + '" rx="' + (rx - 8) + '" ry="' + (ry - 4) +
+    '" fill="#eaf1fb" fill-opacity="0.10" pointer-events="none"/>');
+  // 竖向高光
+  s.push('<rect x="' + (cx - rx + 7) + '" y="' + (topY + 8) + '" width="14" height="' + (inner - 18) +
+    '" rx="7" fill="url(#hl' + uid + ')" pointer-events="none"/>');
+  // 刻度 25/50/75
+  [0.25, 0.5, 0.75].forEach(function (f) {
+    var y = botY - inner * f;
+    s.push('<path d="M' + (cx - rx + 3) + ' ' + y.toFixed(1) + ' h' + (rx * 2 - 6) +
+      '" stroke="#ffffff" stroke-opacity="0.15" stroke-dasharray="3 5" pointer-events="none"/>');
+  });
+  s.push('</svg>');
+  return s.join('');
+}
+
+/** 高亮某一层液体（用户：「鼠标放过去需要高亮那部分液体」）——
+ *  命中的那层提亮 + 其它层压暗，一眼看出"我指的这一块是哪一层"。
+ *  ⚠️ 走 `data-i`：同一层的侧面 path 和顶面椭圆都带同一个 `data-i`，一起亮 ✓ */
+function tankHighlight(holder, idx) {
+  if (!holder) return;
+  if (holder.getAttribute('data-hl') === String(idx)) return;
+  holder.setAttribute('data-hl', idx == null ? '' : String(idx));
+  var els = holder.querySelectorAll('[data-i]');
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    if (idx == null) {
+      el.style.filter = '';
+      continue;
+    }
+    el.style.filter =
+      el.getAttribute('data-i') === String(idx)
+        ? 'brightness(1.45) saturate(1.3)'
+        : 'brightness(0.68) saturate(0.85)';
+  }
+}
+
+/** 悬停出明细：从被指到的元素往上找 `data-i`（装饰层都 pointer-events:none，
+ *  但胶囊/玻璃万一挡住也能兜住） */
+function capTipShow(ev, layers, holder) {
+  var tip = $('cap-tip');
+  if (!tip) return;
+  var el = ev && ev.target;
+  var idx = null;
+  while (el && el !== document.body) {
+    if (el.getAttribute && el.getAttribute('data-i') != null) {
+      idx = el.getAttribute('data-i');
+      break;
+    }
+    el = el.parentNode;
+  }
+  tankHighlight(holder, idx == null ? null : Number(idx));
+  if (idx == null) {
+    tip.style.display = 'none';
+    return;
+  }
+  var L = layers[Number(idx)];
+  if (!L) {
+    tip.style.display = 'none';
+    return;
+  }
+  var html =
+    '<b>' + L.name + '</b><br>' + L.tok.toLocaleString() + ' token · ' + L.pct.toFixed(1) + '%' +
+    (L.chars ? '<br><span style="opacity:.7">' + L.chars.toLocaleString() + ' 字</span>' : '');
+  if (L.files && L.files.length) {
+    var list = L.files.slice(0, 7);
+    html += '<div style="opacity:.72;font-size:11px;margin-top:4px;line-height:1.55">' + list.join('<br>');
+    if (L.files.length > 7) html += '<br>…还有 ' + (L.files.length - 7) + ' 项';
+    html += '</div>';
+  }
+  tip.innerHTML = html;
+  tip.style.display = 'block';
+  /* 贴着鼠标右下 16/18px；快出右边/下边就翻到另一侧（不然提示框会被视口切掉） */
+  var r = ev.clientX || 0;
+  var b = ev.clientY || 0;
+  var tw = tip.offsetWidth || 220;
+  var th = tip.offsetHeight || 80;
+  var left = r + 16;
+  var top = b + 18;
+  if (left + tw > window.innerWidth - 8) left = Math.max(8, r - tw - 16);
+  if (top + th > window.innerHeight - 8) top = Math.max(8, b - th - 12);
+  tip.style.left = left + 'px';
+  tip.style.top = top + 'px';
+}
+
+async function renderCapacity() {
+  var box = $('cap-lite');
+  var fullBox = $('cap-full');
+  if (!box) return;
+  box.textContent = '读取中…';
+  if (fullBox) fullBox.textContent = '';
+  var j = {};
+  try {
+    /* ⚠️⚠️ 2026-11-27 修（用户截图：在**爱音**的页面上，容量面板显示的是 saki 的数字）——
+     *   这里原来是裸 `fetch()`，**没带 `x-saki-account` 头** ⇒ 请求落到**本进程**
+     *   （3099 = 主号）⇒ 面板算的永远是主号的提示词 ✗
+     *   `api()` 会自动带上当前选中的号（见它的实现），所以走它就对 ✓
+     *   ⚠️ `loadMemory()` 一直用的是 `api()`，所以列表那半边是对的 —— 只有这个面板漏了。 */
+    j = await api('/api/memory/capacity');
+  } catch (e) {
+    box.textContent = '读取失败：' + e.message;
+    return;
+  }
+  if (!j.ok) {
+    box.textContent = '读取失败：' + (j.error || '未知');
+    return;
+  }
+  /* ⚠️ 2026-11-27 加：面板上标明「这次算的是哪个号」。
+     ⚠️ 它显示的是**后端自己报的** `account`（不是前端以为的），所以能当证据用：
+        前端以为选了爱音、后端却报 10000002 ⇒ 就是号头没带上 / 没转发 ✗ */
+  try {
+    var whoEl = $('cap-who');
+    if (whoEl) {
+      var whoName = String(j.accountName || '');
+      var whoQq = String(j.account || '');
+      whoEl.textContent = whoQq
+        ? '📇 这组数字算的是：' + (whoName ? whoName + '（' + whoQq + '）' : whoQq)
+        : '';
+      /* ⚠️ 2026-11-28 加：模型没跑时那个上限是按 CONFIG.ctx 算的 —— 得标出来，
+         否则数字看着正常（91.8%），其实是估的、不是从活着的模型读的 */
+      if (j.ctxLive === false) whoEl.textContent += ' ｜ ⚠️ 本地模型没在跑，上限按启动参数算';
+    }
+  } catch (e) {}
+
+  /* ⚠️⚠️ 悬浮框必须挂到 `<body>` 上（用户报「悬浮信息离鼠标太远了」）——
+   *   `.card` 带 `backdrop-filter` ⇒ 它会成为 `position:fixed` 的**包含块**，
+   *   提示框留在卡片里时，`clientX/clientY` 被当成"卡片内坐标" ⇒ 偏出去一大截 ✗
+   *   移到 body 下之后才真正相对视口定位 ✓ */
+  var tipEl = $('cap-tip');
+  if (tipEl && tipEl.parentElement !== document.body) document.body.appendChild(tipEl);
+
+  var lite = j.lite || {};
+  var full = j.full || {};
+  /* ⚠️ 上限全部**由后端自动读**（本地 llama-server 的 meta.n_ctx / 云端的 context_window），
+     读不到就是 0 ⇒ 界面显示"未提供"，不写死任何数 ✗ */
+  var liteCtx = Number(j.ctxLimit || 0);        // 本地当前 -c
+  var liteTrain = Number(j.ctxTrain || 0);      // 本地模型原生（常远大于 -c）
+  var fullCtx = Number(j.fullCtxLimit || 0);    // 云端 context_window
+  var fullModel = String(j.fullCtxModel || '');
+
+  var liteLayers = tankLayers(lite.parts, sumTok(lite.parts));
+  var fullLayers = tankLayers(full.parts, sumTok(full.parts));
+  /* ⚠️ 液面 = **最大占用量**（用户：「显示的要是最大占用量，加上所有动态的」）——
+   *   静态提示词只是基线，真实一轮还要拼群聊记录 / 此刻状态 / 时间 / 识图 / 转发 / 记忆 /
+   *   工具定义 …，而且 `n_ctx` 是「输入 + 生成」的总窗口 ⇒ 还要再加**输出预留 maxTokens**
+   *   ⇒ 输入取实测峰值（`spend-detail` 的最大 pt），没记录才退回静态估算 ✓ */
+  var liteMaxOut = Number(lite.maxOut || 0);
+  var fullMaxOut = Number(full.maxOut || 0);
+  var liteIn = Number(lite.peak || 0) > 0 ? Number(lite.peak) : Number(lite.tokens || 0);
+  var fullIn = Number(full.peak || 0) > 0 ? Number(full.peak) : Number(full.tokens || 0);
+  var liteUse = liteIn + liteMaxOut;
+  var fullUse = fullIn + fullMaxOut;
+  var liteFill = liteCtx > 0 ? (liteUse / liteCtx) * 100 : 0;
+  var fullFill = fullCtx > 0 ? (fullUse / fullCtx) * 100 : 0;
+
+  /** ISO（`spend-detail` 里是 UTC）→ 本地 `MM-DD HH:mm` */
+  function fmtAt(s) {
+    var d = new Date(s);
+    if (!s || isNaN(d.getTime())) return '';
+    var p = function (n) {
+      return n < 10 ? '0' + n : '' + n;
+    };
+    return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  var wrap = document.createElement('div');
+  wrap.style.cssText = 'display:flex;gap:26px;align-items:flex-start;flex-wrap:wrap';
+
+  function pctColor(p) {
+    if (p >= 90) return '#ff6b6b';
+    if (p >= 70) return '#f0b429';
+    return '#5ad19a';
+  }
+
+  function one(layers, fillPct, title, use, ctx, chars, inTok, maxOut, peakAt, extra) {
+    var cell = document.createElement('div');
+    cell.style.cssText = 'text-align:center;min-width:190px';
+    var holder = document.createElement('div');
+    holder.style.cssText = 'position:relative;display:inline-block;cursor:crosshair';
+    holder.innerHTML = tankSvg(layers, fillPct);
+    holder.onmousemove = function (ev) {
+      capTipShow(ev, layers, holder);
+    };
+    holder.onmouseleave = function () {
+      var t = $('cap-tip');
+      if (t) t.style.display = 'none';
+      tankHighlight(holder, null);
+    };
+    cell.appendChild(holder);
+
+    var pBig = document.createElement('div');
+    pBig.style.cssText =
+      'font-size:23px;font-weight:900;line-height:1.15;margin-top:2px;color:' +
+      (ctx > 0 ? pctColor(fillPct) : '#8fa0bd');
+    pBig.textContent = ctx > 0 ? fillPct.toFixed(1) + '%' : '—';
+    cell.appendChild(pBig);
+
+    var t1 = document.createElement('div');
+    t1.style.cssText = 'font-weight:800;font-size:12.5px;margin-top:2px';
+    t1.textContent = title;
+    cell.appendChild(t1);
+
+    var t2 = document.createElement('div');
+    t2.style.cssText = 'font-size:11px;color:var(--dim);line-height:1.65;margin-top:2px';
+    var tok = Math.round(Number(use || 0)).toLocaleString();
+    t2.innerHTML =
+      '最大 ≈ ' + tok +
+      (ctx > 0 ? ' / ' + Number(ctx).toLocaleString() + ' token' : ' token（上限未提供）') +
+      '<br>输入 ' + Math.round(Number(inTok || 0)).toLocaleString() +
+      (maxOut > 0 ? ' + 输出 ' + Number(maxOut).toLocaleString() : '') +
+      '<br>' + (peakAt ? '峰值 ' + fmtAt(peakAt) : '暂无实测峰值（按静态估）') +
+      (chars ? ' · ' + Number(chars).toLocaleString() + ' 字' : '') +
+      (extra ? '<br><span style="opacity:.8">' + extra + '</span>' : '');
+    cell.appendChild(t2);
+    return cell;
+  }
+
+  wrap.appendChild(
+    one(
+      liteLayers, liteFill, '本地（极简提示词）', liteUse, liteCtx, lite.total,
+      liteIn, liteMaxOut, lite.peakAt,
+      liteTrain > liteCtx ? '模型原生 ' + liteTrain.toLocaleString() : ''
+    )
+  );
+  wrap.appendChild(
+    one(
+      fullLayers, fullFill, '全量（知识库）', fullUse, fullCtx, full.total,
+      fullIn, fullMaxOut, full.peakAt,
+      fullModel ? fullModel + ' · 上限读自 /v1/models' : ''
+    )
+  );
+
+  // 图例：只列大类（两罐共用；同色同义）
+  var legend = document.createElement('div');
+  legend.style.cssText = 'font-size:12px;color:var(--dim);line-height:2.05;min-width:180px;padding-top:8px';
+  var seen = {};
+  liteLayers.concat(fullLayers).forEach(function (L) {
+    if (seen[L.kind]) return;
+    seen[L.kind] = 1;
+    var row = document.createElement('div');
+    var dot = document.createElement('span');
+    dot.style.cssText =
+      'display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:7px;vertical-align:middle;background:' +
+      tankColor(L.kind);
+    row.appendChild(dot);
+    var nm = document.createElement('span');
+    nm.style.cssText = 'vertical-align:middle';
+    nm.textContent = L.name;
+    row.appendChild(nm);
+    legend.appendChild(row);
+  });
+  wrap.appendChild(legend);
+
+  box.textContent = '';
+  box.appendChild(wrap);
+  if (fullBox) fullBox.textContent = '';
+}
+document.addEventListener('DOMContentLoaded', () => {
+  if (typeof renderCapacity === 'function' && $('cap-lite')) {
+    // 记忆页打开时一起刷（loadMemory 里也会调）
+    setTimeout(() => renderCapacity(), 800);
+  }
+});
+
 </script>
 </body>
 </html>

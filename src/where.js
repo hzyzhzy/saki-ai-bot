@@ -200,6 +200,21 @@ export function hint(now = Date.now()) {
   ].join('\n');
 }
 
+/**
+ * 给**极简提示词**用的一行版（小模型吃不下全量那段说明，只要"在哪、在干嘛"）。
+ * 没有状态就返回空串（那块整个不出现，不占 token）。
+ */
+export function brief(now = Date.now()) {
+  try {
+    const s = current(now)
+    const w = String(s?.where ?? "").trim()
+    const d = String(s?.doing ?? "").trim()
+    if (!w && !d) return ""
+    return [w, d].filter(Boolean).join(" · ")
+  } catch {
+    return ""
+  }
+}
 /** 给管理界面 / 自检看 */
 export function status(now = Date.now()) {
   const s = current(now);

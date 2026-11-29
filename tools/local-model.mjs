@@ -63,7 +63,7 @@ export const CONFIG = {
    *   ⇒ 抬到 40960：32,247 + 8,000 = 40,247 < 40,960 ✓ 刚好装下
    *   ⚠️ 代价：KV cache 从 32,768 涨到 40,960（q4_0，约 +700MB）
    *   ⚠️ 上面那段"从 65536 降到 49152"的教训是 **parallel 2** 时的，现在 parallel 1 ⇒ 40960 安全 ✓ */
-  ctx: 40960,
+  ctx: 53248,
   /**
    * ⚠️ 2026-11-20 加：**启动后预热哪个号的人设**（`personas/<id>/prompt/lite.md`）
    *   ⚠️ 一个 llama-server 只有一个 cache：三个号的 lite.md 各 ~4.7 万 token，
@@ -85,7 +85,7 @@ export const CONFIG = {
    *   ⇒ 200 token 把思考**截在"犹豫"上**，还没走到"决定调 + 填参数"就被掐断 ✗
    *   ⚠️ 这不是为了首字（首字是"卡片出现 → 思考链第一个字"，跟思考多长无关）；
    *     代价是**总时长**变长（思考部分也算生成），所以只加到 600、不要无限放 ✓ */
-  reasoningBudget: 600,
+  reasoningBudget: 300,
   /**
    * ⚠️ 2026-11-21 加：**prefill 加速三件套**（首字延迟的主要成本在 prefill）
    *
@@ -133,8 +133,18 @@ export const CONFIG = {
    *
    *   ⇒ 步长抬回 1024 ⇒ 上限 ~58 × 1024 ≈ 59k ⇒ 完全覆盖 32k 的提示词 ✓
    *   ⚠️ 代价只是恢复粒度变粗（对齐到 1024 边界，少命中几十个 token），可以忽略。
-   *   ⚠️ 别再把步长调小 —— 上限会跟着等比缩水，越调越糟 ✗ */
-  checkpointMinStep: 1024,
+   *   ⚠️ 别再把步长调小 —— 上限会跟着等比缩水，越调越糟 ✗
+   *
+   * ⚠️⚠️⚠️ 2026-11-27 实测复核（`-c` 已经是 65536，不是当年的 32k）：
+   *   `cached` **恒定 35,533** ⇒ 35,533 / 1024 ≈ **34.7 个检查点**（比 58 又少了 ——
+   *   ctx 翻倍之后内存 clamp 更狠）。而真实提示词 45,888 token ⇒ 只能恢复 77% ✗
+   *   现场（连续两条，中间只插了她自己一次 `phrase` 判定）：
+   *     23:40:14 bot pt=45,888 cached=35,533 77%（首字 22.1 秒）
+   *     23:41:53 bot pt=46,067 cached=35,533 77%
+   *   ⇒ **恢复上限 = 实际存下的检查点数 × 步长**（34 × 1024 = 34,816，加上对齐误差 ≈ 35,533）
+   *   ⇒ 步长 1024 → **2048** ⇒ 34 × 2048 = **69,632** ⇒ 完全盖住 45,888 的提示词 ✓
+   *   ⚠️ 步长调**大**是安全方向（上限变大、粒度变粗）；调**小**会把上限等比压死 ✗ */
+  checkpointMinStep: 2048,
   /**
    * ⚠️⚠️⚠️ 2026-11-21 关键发现（日志里那句是决定性的）：
    *
@@ -202,6 +212,19 @@ export const CONFIG = {
    *     ⇒ `UND_ERR_CONNECT_TIMEOUT` ⇒ 判断失败 ⇒ **判不过就不接** ⇒ 一条都不回 ✗✗
    *   ⇒ 2 个 slot：主生成占一个，辅助请求用另一个，互不堵死 ✓
    *   ⚠️ 代价：KV cache 大概多占 0.9G（64k 上下文 q4），显存要留够 ✓
+   *
+   * ⚠️⚠️⚠️ 2026-11-28 打开（用户：「**那就分一个小槽出来**」）——
+   *   现场：辅助请求（`owner-recent` 749 token / `speak-judge` 2,550 token）插一次，
+   *   紧接着的 `bot` 就只能复用 **35,533**（77~78%），要多算 10,200 token ≈ 5.7 秒 ✗
+   *   而同一时间轴上**没插辅助请求的那条 bot 拿到 100%**（cached 45,725 / pt 45,731）✓
+   *   ⇒ 一个槽被两种形状来回写，谁也留不住状态。
+   *
+   *   ⚠️ `-c` 是**总量、被 parallel 平分** ⇒ 开 2 槽必须同时把 ctx 抬上去，
+   *   否则每槽只剩 32,768，主提示词 45,888 直接装不下 ✗
+   *   ⇒ 现在：ctx 90,112 ÷ 2 = **每槽 45,056**（主提示词 45,888 要再缩一点才塞得下，
+   *     见 `knowledge.js` 的 `OWNER_RECENT_CHARS` 3,000 → 2,000）
+   *   ⚠️ 显存只剩 ~1GB（8,188 总 / 6,947 已用）⇒ KV 要从 2.3G 涨到 ~3.2G，
+   *     起来后先看 `nvidia-smi`；OOM 就退到 `ctx: 86016`（每槽 43,008）并把提示词再缩 1,000。
    */
   parallel: 1,
   /**
@@ -348,13 +371,28 @@ export async function warmup(personaId = 'saki', timeoutMs = 180000) {
         .filter((f) => /^_prompt-.+\.last\.txt$/.test(f))
         .map((f) => ({ f, m: statSync(join(dir, f)).mtimeMs }))
         .sort((a, b) => b.m - a.m);
-      if (cands.length) {
-        const t = readFileSync(join(dir, cands[0].f), 'utf8');
-        // 太短的 dump 不靠谱（可能是半截），至少 20,000 字才用
-        if (t && t.length > 20000) {
-          sys = t;
-          warmSource = cands[0].f;
-        }
+      /* ⚠️⚠️⚠️ 2026-11-27 加**长度上限**（用户：「本地模型启不动了」——
+       *   实测启动回执里 `warmup: {ok:true, detail:["主人: HTTP 400","群友: HTTP 400"],
+       *   chars:159702}` ⇒ **预热一次都没成功过**）——
+       *
+       *   上面那段注释写的前提是"dump 是 `buildLitePrompt()` 拼的"（≈28,900 token，
+       *   塞得进 40,960 的 ctx）。可现在走的是**全量提示词**，最新那份 dump 有
+       *   **159,702 字 ≈ 11 万 token** ⇒ 直接超上下文 ⇒ 400 ✗
+       *
+       *   ⇒ **超过 ctx 能装下的字数就别用它**，退回 `lite.md`（4 万字 ≈ 3 万 token，正好塞得进）✓
+       *   ⚠️ `ctx` 的单位是 **token**，中文约 0.7~0.8 token/字 ⇒ 按 1 字 = 1 token 保守折算，
+       *      宁可少用一点，也不要再撞 400 ✗
+       *   ⚠️ `cands` 已经按 mtime 降序 ⇒ 取**第一个长度合适的**（不一定是第一个）✓ */
+      const _maxChars = Math.max(20000, Math.floor(Number(CONFIG.ctx) || 40960));
+      for (const c of cands) {
+        try {
+          const t = readFileSync(join(dir, c.f), 'utf8');
+          if (t && t.length > 20000 && t.length <= _maxChars) {
+            sys = t;
+            warmSource = c.f;
+            break;
+          }
+        } catch {}
       }
     } catch {}
 

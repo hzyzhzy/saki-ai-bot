@@ -20,6 +20,8 @@ import * as diary from './diary.js';
 import * as ownerUpdate from './owner-update.js';
 // ⚠️ 2026-10-17 加：**主人最近的近况**短时记忆（48 小时滚动）—— 攒够就总结、定期清过期的 ✓
 import * as ownerRecent from './owner-recent.js';
+/* ⚠️ 2026-11-29 加：梗库（查库 + 每周同步） */
+import * as memeWiki from './meme-wiki.js';
 /* ⚠️ 2026-11-06 加：日常事件那一格要判"冷场多久 + 同类刚说过什么"（见「日常事件接同类的话」那段） */
 import * as recentStore from './recent.js';
 import * as life from './life.js';
@@ -49,6 +51,7 @@ import * as privateWork from './private-work.js';
 import * as remind from './remind.js';
 // ⚠️ 待发箱（2026-09-15 要求：没发出去的，通道正常之后自动补发）
 import * as outbox from './outbox.js';
+import * as memoryCompact from './memory-compact.js';
 import { streamChat } from './llm.js';
 import { faceTags, faceFiles } from './faces.js';
 import { initCollector } from './collector.js';
@@ -63,6 +66,14 @@ import * as qzoneComment from './qzone-comment.js';
 const bot = new Bot();
 let reconnectTimer = null;
 let stopping = false;
+/* ⚠️ 2026-11-29 加（「**没有登录就不要一直拉起 QQ**」）——
+ *   原来断线后**固定 3 秒**重连一次，协议端没起 / QQ 没登录时会一直循环敲门：
+ *   实测副号指向一个根本没在听的端口，一晚累积重连 **28,389 次**（每 3 秒一次），
+ *   既刷日志、又让协议端反复被敲（用户看到的就是"登录窗口一直弹"）。
+ *   ⇒ 改成**指数退避**：3s → 6s → 12s → 24s → 48s → 60s 封顶；
+ *     连上一次就清零，恢复成 3 秒的正常节奏 ✓
+ *   ⚠️ 不做"失败 N 次就彻底不连" —— QQ 后来登上时还得能自己接回来。 */
+let connectFails = 0;
 
 // ── 启动前体检 ────────────────────────────────────────
 const problems = validate();
@@ -363,6 +374,9 @@ function connectForward() {
 
   ws.on('open', () => {
     log.info('连接成功');
+    // ⚠️ 连上了就把退避计数清零（下次再断还是从 3 秒起步）✓
+    if (connectFails) log.info(`（重连成功，之前失败 ${connectFails} 次）`);
+    connectFails = 0;
     bot.attach(ws);
     startHeartbeat();
     // ⚠️ 心跳之外再加一道**收消息自检**（心跳照不出"能发不能收"）—— 见上面那段注释 ✓
@@ -687,8 +701,13 @@ function connectForward() {
     if (code === 1008 || code === 4001) {
       log.error('被 NapCat 拒绝：accessToken 不匹配。请检查 config.yml 与 NapCat 网络配置里的 token 是否一致。');
     }
-    const wait = config.onebot.reconnectInterval;
-    log.info(`${wait / 1000}s 后重连…（确认 NapCat 已启动并已登录 QQ）`);
+    const base = Number(config.onebot.reconnectInterval) || 3000;
+    connectFails += 1;
+    const wait = Math.min(base * 2 ** Math.min(connectFails - 1, 5), 60_000);
+    log.info(
+      `${(wait / 1000).toFixed(0)}s 后重连…（第 ${connectFails} 次；` +
+        `确认协议端已启动并已登录 QQ —— 一直连不上会退到 60s 一次，不会每 3 秒敲）`,
+    );
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connectForward, wait);
   });
@@ -1117,6 +1136,31 @@ if (config.ownerRecent?.enable !== false) {
     }
   }, 60 * 60 * 1000).unref();
   log.info('主人近况（短时记忆）：每 10 分钟看要不要总结，超过 48 小时自动清掉 ✓');
+}
+
+/* ⚠️⚠️ 2026-11-29 加（用户选 C：**梗库每周自动同步一次**）——
+ *
+ *   词库 `knowledge/memes.db`（6792 条）是从 cnmeme.wiki 拉的静态文件，作者那边
+ *   **没有自动更新**（db 最后提交是 11-05，仓库里也没有 .github/workflows）✗
+ *   而梗站的公开 API 是通的 ⇒ 自己补。
+ *
+ *   节奏：每 6 小时看一次"该不该跑"，真跑的条件在 `maybeSync()` 里 ——
+ *     · 距上次 ≥ 7 天（11-03→11-05 两天才涨 74 条，一周一次够了）；
+ *     · 且落在 `observe.window` 那四段里（跟"别随时打断缓存"一个口径）；
+ *     · 起 detached 子进程跑 `tools/meme-sync.mjs --no-existing`（只补新词条、不动已有的），
+ *       约 4~5 分钟，**不占 bot 主线程**；
+ *     · 跑完 db 的 mtime 变了 ⇒ 下次查库自动重开 ⇒ **热生效、不用重启** ✓
+ */
+if (config.memeWiki?.autoSync !== false) {
+  setInterval(() => {
+    try {
+      const r = memeWiki.maybeSync();
+      if (r?.started) log.info('[梗库] 本周同步已启动（后台跑，完了自动生效）');
+    } catch (e) {
+      log.debug(`[梗库] 定时同步出错：${e.message}`);
+    }
+  }, 6 * 60 * 60 * 1000).unref();
+  log.info('梗库：每 6 小时看一次，满 7 天且在观察窗口内就后台同步一次 ✓');
 }
 
 /* ⚠️⚠️ 2026-11-23 加：**定时重启本地模型**（用户：「做」）——
@@ -1634,6 +1678,27 @@ function startOutboxTick() {
     }
   };
   setInterval(tick, every).unref();
+  /* ⚠️⚠️⚠️ 2026-11-27 加（用户：「**重启的时候能不能不要打断模型的生成过程，
+   *   重启好马上把生成好的发出去**」）——
+   *
+   *   原来只有上面那个定时器（默认 **60 秒**一轮）⇒ 重启后要**干等一分钟**
+   *   才把上次已经生成好、只差一步没发出去的那几条补发掉 ✗
+   *   而重启最频繁的时候（改代码、调试）恰好就是"刚生成完就被杀"的高发窗口。
+   *
+   *   ⇒ 启动后 **先高频补发 2 分钟**（每 5 秒一次），之后回到常规的 60 秒：
+   *     · `tick` 里本来就有 `if (!bot?.selfId) return` 和 `if (!outbox.pending()) return`
+   *       ⇒ 没登录 / 没积压时这两分钟是**纯空跑**，不花钱也不打扰 ✓
+   *   ⚠️ 只救"已经生成好、只差没发"的；**正在生成中的救不了**（硬杀进程就是断）✗ */
+  let fast = 0;
+  const fastTimer = setInterval(() => {
+    if (++fast > 24) {
+      clearInterval(fastTimer); // 24 次 × 5 秒 = 2 分钟
+      return;
+    }
+    tick();
+  }, 5000);
+  fastTimer.unref();
+  log.debug('待发箱：启动后 2 分钟内每 5 秒补发一次（之后回到常规间隔）');
   log.info(
     `待发箱：每 ${Math.round(every / 60000)} 分钟看一次，` +
       `现在有 ${outbox.pending()} 批没发出去（超过 ${Math.round((config.outbox?.maxAgeMs ?? 0) / 60000)} 分钟就丢掉）`,
@@ -1643,6 +1708,11 @@ function startOutboxTick() {
 // ⚠️ 待发箱的定时器**无条件注册**（和剧情那个一样）：
 //    总开关只该管"要不要主动生成"，不该管"已经生成、只是没发出去的东西"。
 startOutboxTick();
+
+/* 每周一次「记忆压缩」—— 由模型自己决定留什么、删什么（见 `memory-compact.js` 头部）。
+ * ⚠️ 它每小时只看一眼：**满 7 天 + 凌晨 3~5 点 + 此刻没有模型调用在跑**才真压，
+ *    其余时候直接返回 ⇒ 平时零开销，也不会跟聊天抢本地那个唯一的 KV 槽 ✓ */
+memoryCompact.startMemoryCompactTick(() => bot.selfId);
 
 /**
  * ⚠️⚠️⚠️ 2026-10-22 加（用户：「**上传的时候失败了也要记下来，下次重启继续发**」）——

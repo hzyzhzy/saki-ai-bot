@@ -74,7 +74,19 @@ async function collect(messages, meta = {}) {
     // ⚠️ 2026-11-18：**观察总结/空间摘要固定走云端**（`noLite: true`）——
     //    这份提示词本身就把群聊记录全塞进去（实测 8 万 token），
     //    本地小模型 32K 上下文直接 400 ✗（日志：`[空间] 生成失败 400 (81100 tokens)`）
-    for await (const d of streamChat(messages, undefined, { report, noLite: true })) out += d;
+    /* ⚠️⚠️⚠️ 2026-11-27 加 `maxTokens`（用户：「**自动总结时的最大输出 token 要加大，
+     *   要不然总结不完**」）——
+     *
+     *   原来这里什么都不传 ⇒ 用当前 provider 的 `maxTokens`。
+     *   而本地 4B 那家配的是 **1024** ⇒ 实测群观察总结的输出正好卡在 **1,024 token**
+     *   （截图那次：`输出 1,024 tok`，群友写到一半就断了，后面的群友根本没提到）✗
+     *
+     *   ⇒ 总结类任务固定给 **4000**（约 3,000 汉字，够写完十来个群友 + 大事），
+     *      可用 `config.observe.maxTokens` 覆盖。
+     *   ⚠️ 本地 4B 的 ctx 现在是 49,152、这份提示词才 4,399 token ⇒ 塞得下 ✓
+     *   ⚠️ 别跟着主聊天的 `maxTokens` 走 —— 聊天要短，总结要长，两者不是一回事 ✗ */
+    const sumMax = Number(config.observe?.maxTokens) > 0 ? Number(config.observe.maxTokens) : 4000;
+    for await (const d of streamChat(messages, undefined, { report, noLite: true, maxTokens: sumMax })) out += d;
   } finally {
     try {
       if (tlId) {
@@ -99,12 +111,65 @@ async function collect(messages, meta = {}) {
  *    主号 / 单号时 `KDIR === KNOWLEDGE_DIR` ⇒ 路径一个字都不变。
  */
 const KDIR = knowledgePrivateDir();
-const FILE = join(KDIR, 'group-memory.md');
+/* ⚠️⚠️ 2026-11-28：**共享的 `group-memory.md` 停用了**（用户选了「连文件一起删」）——
+ *   它的所有内容（73 条群友 + 一堆混在一起的大事）都是"所有群写进一个文件"时期的遗留，
+ *   那本来就违反「大事绝不跨群」。现在每个群写自己的 `groups/<群号>.md` ✓
+ *
+ *   这个常量只剩一个用途：**没有群号的桶**（`gid` 为空，比如旧数据）该落到哪。
+ *   给它一个不会被误当成"共享记忆"的名字 ⇒ `groups/_no-group.md`（真出现才建）✓
+ *   ⚠️ 别改回 `group-memory.md`：那个文件已经删了，写它等于凭空造一个"共享记忆"回来 ✗ */
+const FILE = join(KDIR, 'groups', '_no-group.md');
 const BEGIN = '<!-- AUTO-OBSERVE:BEGIN -->';
 const END = '<!-- AUTO-OBSERVE:END -->';
 
-/** 待观察的原始消息（只放内存，重启就丢 —— 观察是慢积累，丢一点无所谓） */
+/**
+ * 待观察的原始消息。
+ *
+ * ⚠️⚠️ 2026-11-27 改（用户：「群里的印象为什么只有两个群」）——
+ *   原来写的是"只放内存，重启就丢，丢一点无所谓"，可它现在**必须落盘**：
+ *   `observe.threshold` 被设成 999999（按条数触发等于关了），能触发的只剩
+ *   `maxAgeMs`（6 小时）那条兜底 —— 而进程一晚重启十几次，pending 每次清零
+ *   ⇒ 6 小时那条**永远等不到** ⇒ 只有两个群（200000006 / 200000001）
+ *   在 06:19 那次碰到过写入，其余 9 个群的印象和「最近发生的事」全靠旧文件 ✗
+ *   ⇒ 落盘到 `state/observe-pending.json`（只留 24 小时内的），重启接着攒 ✓
+ */
 let pending = [];
+
+const PENDING_FILE = () => join(stateDir(), 'observe-pending.json');
+let _pendingSavedAt = 0;
+
+/** 启动时把上次没总结完的攒着的东西接回来 */
+function loadPending() {
+  try {
+    const arr = JSON.parse(readFileSync(PENDING_FILE(), 'utf8'));
+    if (!Array.isArray(arr)) return;
+    const now = Date.now();
+    pending = arr
+      .filter((m) => m && Number(m.at) && now - Number(m.at) < 24 * 3600 * 1000)
+      .slice(-2000);
+    if (pending.length) {
+      log.info(`[观察] 接回上次没总结完的 ${pending.length} 条消息（重启不再清零）`);
+    }
+  } catch {
+    /* 没有 / 坏了：从空开始，不影响聊天 */
+  }
+}
+
+/** 攒的消息落盘（节流 10 秒；`force` 用在"刚总结完、列表变了"的时候） */
+function savePending(force = false) {
+  const now = Date.now();
+  if (!force && now - _pendingSavedAt < 10000) return;
+  _pendingSavedAt = now;
+  try {
+    const tmp = `${PENDING_FILE()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(pending), 'utf8');
+    renameSync(tmp, PENDING_FILE());
+  } catch (e) {
+    log.debug(`[观察] 攒的消息落盘失败（不影响聊天）：${e.message}`);
+  }
+}
+
+loadPending();
 /** 上次总结时的消息计数 */
 let seen = 0;
 /** 防止并发跑两次 */
@@ -233,6 +298,9 @@ export function note(event, text) {
   });
   // 别无限攒（万一一直没触发）
   if (pending.length > 2000) pending = pending.slice(-1000);
+  /* ⚠️ 2026-11-27：攒的消息**落盘**（节流 10 秒）—— 见 `pending` 上面那段注释：
+   *   threshold 设成 999999 之后全靠 6 小时兜底，重启清零就永远等不到 ✗ */
+  savePending();
 }
 
 export function pendingCount() {
@@ -314,9 +382,14 @@ function patchFile(body, file = FILE) {
           { recursive: true },
         );
       } catch { /* 建不出来就等写盘那步自己报错 */ }
+      /* ⚠️ 2026-11-27：新建时就把**群号**写进标题（用户：「群里大事记录的时候记一下是哪个群，
+       *   如果问到就能回答」）—— 不然她记得事、说不出是哪个群 ✗ */
+      const gidHead = (String(file).match(/groups[\\/]([^\\/]+)\.md$/) ?? [])[1] ?? '';
       raw = isDm
         ? '# 私聊记忆（跟这个人私聊时攒下来的）\n\n> 这份**只在跟这个人私聊时注入**，别的群、别的人都看不到。\n'
-        : '# 群资料（这个群自己的）\n\n> 这份**只给这个群用**，别的群看不到。\n';
+        : `# 群资料 · ${gidHead || '（群号未知）'}（**只给这个群用**）\n\n` +
+          `> 群号：**${gidHead}**（下面这些印象都是**这个群**里攒的；讲到里面的事就说是这个群发生的）\n\n` +
+          '> 这份**只给这个群用**，别的群看不到。\n';
     } else {
       // ⚠️ 2026-10-07 修（用户报「爱音不记得路口的事」+ 它的日志刷了一整天的这条 WRN）：
       //    这是**主** `group-memory.md`（`file === FILE`）第一次写时的路径 ——
@@ -457,8 +530,32 @@ function siblingPeople(gid, batch) {
   );
 }
 
-const PROMPT = `你在帮一个 QQ 群客服机器人**维护**对群和群友的了解。这不是一次性印象，是一份会一直修的记忆。
+/**
+ * 给群聊记录里**每条消息**贴一个「几月几日 + 时段」的模糊时间前缀（2026-11-28 加）。
+ *
+ * 用户：「群大事总结的时候应该加个时间描述，不用很精准，但是至少要有几月几日上午或者晚上
+ * 这种模糊描述」—— 原来喂给模型的材料只有 `名字：内容`，**一个时间都没有**
+ * ⇒ 模型只能写「最近：xxx」（实测 5 个群的大事全是"最近："）✗
+ *
+ * ⚠️ 颗粒只到**半天**（`11月28日晚上`）：精确到分钟既没必要、还会被模型抄成假精度，
+ *   而且模型本来也分不清"这条是几点"对大事有多重要 ✓
+ */
+function stampOf(ms) {
+  const d = new Date(Number(ms) || Date.now());
+  const hh = d.getHours();
+  const part =
+    hh < 5 ? '凌晨' : hh < 9 ? '早上' : hh < 12 ? '上午' : hh < 14 ? '中午' : hh < 18 ? '下午' : hh < 23 ? '晚上' : '深夜';
+  return `${d.getMonth() + 1}月${d.getDate()}日${part}`;
+}
+
+const PROMPT = `你在帮群里的一个机器人**维护**她对这群人和这个群的了解。这不是一次性印象，是一份会一直修的记忆。
 你会看到**它现在已经记着的**，以及**一批新的群聊记录**。请输出**更新后的结论**。
+
+⚠️⚠️ **它在群里平时就是个普通群友**（跟大家一块儿闲聊、接梗、吐槽），
+只有别人明确问服务器的事（进服 / 报错 / 模组 / OP / 规则 / 存档）时才负责回答。
+⇒ 写观察的时候**别把普通话题都往"服务器 / MC / 模组"上归纳** ——
+聊电影、吃的、学校、别的游戏、别人的日常，**就按那个话题本身记**，
+不要硬扯成"他关注服务器"。🚫 也别把每个群友都写成"技术 / 模组向的人"✗
 
 ## 输出格式（严格照做）
 
@@ -466,7 +563,8 @@ const PROMPT = `你在帮一个 QQ 群客服机器人**维护**对群和群友�
 - 昵称：这个人的**完整最新评价**（爱好、说话风格、在意什么、怎么跟他打交道）
 
 ### 大事
-- 日期或「最近」：一句话说清发生了什么
+- 11月28日晚上：一句话说清发生了什么
+  ⚠️ 每条都必须以「几月几日 + 时段」开头，照材料里 [11月28日晚上] 那种颗粒 —— 见下面那节
 
 ### 值得记住
 - 主题｜内容
@@ -497,6 +595,27 @@ const PROMPT = `你在帮一个 QQ 群客服机器人**维护**对群和群友�
 - ⚠️ 已经在「已经记下的」里有的**不要再写**；拿不准就不写。
 - 没有可记的，就写一行「无」。
 - 每条一行，写成「主题｜内容」（主题 20 字以内，内容一句话说清）。
+
+## 「大事」这节怎么挑（0~3 条，宁缺勿滥）
+
+这一节只记**真发生过、以后再提起来还对得上**的事。
+
+- ✅ 该记：有人进群 / 退群 · 服务器或它的规则真的变了 · 群里定下的约定和安排 ·
+  谁被处理了 · 第一次出现的事 · 真的在起冲突或者在合作
+- ❌ **玩笑、玩梗、接龙、复读、刷屏、表情包大战 —— 一律不算大事** ✗
+  群友拿某个牌子 / 手机 / 产品开着玩笑互损、编段子、集体刷同一句话，
+  那是**气氛**，不是事件 ⇒ 一个字都不要写
+- ❌ **别把玩笑里的立场当成事实**（例：一群人开玩笑说"某款手机被水军集中黑"，
+  那是个没人当真的段子，**不是**"他在意这件事"、更不是"他认定是水军带的节奏"）✗
+- ❌ 某人某天随口说的话、一时的情绪、提问、求推荐 —— 都不算大事
+- ⚠️ 判断标准一句话：**这件事过半年再提起来，还有人对得上吗？**
+  对不上 ⇒ 不写；只是"当时大家都在笑" ⇒ 不写
+- ⏰⚠️ **每条大事都必须带时间**（2026-11-28 加）—— 写成「**几月几日 + 时段**」：
+  '11月28日晚上'、'11月27日上午'、'11月上旬'（越旧可以越粗）。
+  材料里每条消息前面都有 '[11月28日晚上]' 这种标记，照它取就行。
+  🚫 **不许写「最近」「前几天」「刚刚」** —— 过两天就什么都不是了；
+  🚫 也**不要精确到几点几分**（那是假精度，一会儿就过期）。
+  · 同一件事跨了几天、或者好几条合成一条 ⇒ 用**最早那次**的时间 ✓
 
 ## 怎么更新（这是重点）
 
@@ -555,11 +674,19 @@ const COMPRESS_PROMPT = `你在帮一个 QQ 群客服机器人**整理**它的�
 ### 「大事」这节 —— ✅ **可以按时间压缩**
 
 - **重要的事必须留着**（服务器重启/整改、谁被处理、群里的大变动、有人退群或入群、第一次发生的事）
+- ❌⚠️ **玩笑 / 玩梗 / 接龙 / 刷屏 / 复读留下的条目 —— 直接删掉**（2026-11-28 加）：
+  那些只是**当时的气氛**，不是事件。留着它的后果是：以后每次聊天她都往那个梗上扯，
+  而且会把玩笑里的立场当成事实（现场：一句关于某款手机的玩笑被写成"他认定是水军带节奏"）✗
+  唯一的例外：那个梗**真的引发了后果**（有人因此退群、群规因此改了）⇒ 那记后果，不记梗。
 - **不重要的事可以合并或压短**：
   · 同一类反复发生的 → 合并成一条（「9 月上旬：群里多次因为 X 刷屏，每次都是 Y 出来收场」）
   · 太琐碎的（某人某天随便聊了什么）→ 直接去掉
   · 保留时间感，但**允许模糊**（「9 月上旬」「上个月」）
 - 目标：大事这节**控制在 15 条以内**，越旧越短
+- ⏰⚠️ **每条开头那个时间必须留着**（2026-11-28 加）—— 写的是「几月几日 + 时段」
+  （'11月28日晚上'）。合并 / 压缩旧的时把它写**粗**（'11月上旬'、'10月底'），
+  🚫 **但绝不能把时间删掉**；看到「最近：」「前几天：」这种没有具体时间的旧条目
+  ⇒ 能补个大概就补，补不出来就连那半句一起删掉 ✗
 
 ## 输出格式
 
@@ -587,7 +714,28 @@ export async function summarize(opts = {}) {
   if (config.observe?.enable === false) return { ok: false, reason: '观察功能已关闭' };
   if (running) return { ok: false, reason: '上一次还在跑' };
 
+  /* ⚠️⚠️⚠️ 2026-11-27 加（用户：「自动观察总结尽量集中一个时间，现在不是固定时间间隔总结吗，
+   *   可以防止反复冲掉缓存」）——
+   *   原来每个群**各自按条数 / 6 小时兜底**触发 ⇒ 一天里十几个群零星地跑，
+   *   每次都要打一次模型 ⇒ 本地那个**唯一的 KV 槽**被反复顶掉 ⇒ 聊天缓存一轮轮失效 ✗
+   *   ⇒ 加一个**集中时段**：`observe.window`（例 `04:00-06:00`，支持跨夜 `23:00-05:00`）。
+   *     时段外一律**攒着不跑**；到点一次性把攒的群都处理完 ✓
+   *   ⚠️ 留空 = 不限（保持老行为）；`force` 调用（界面手动点）**不受窗口限制** ✓
+   *
+   *   🔴 2026-11-28 用户再确认一遍：「**但是只能在窗口时间点开始总结**」——
+   *      ⇒ **这里是唯一的启动入口**：窗口外哪怕已经攒了几百条也一律不跑，
+   *        只有进到 `04:00-04:20 / 10:00-10:20 / 16:00-16:20 / 22:00-22:20` 才开工 ✓
+   *      ⚠️ 只管"**开始**"的时点 —— 16:19 开始的这一轮可以跑到 16:25，不用中途掐断 ✓
+   */
+  const winSpec = String(config.observe?.window ?? '').trim();
+  if (winSpec && !opts.force && !inObserveWindow(winSpec, new Date())) {
+    return { ok: false, reason: `不在观察时段（${winSpec}）内，先攒着` };
+  }
+
   const threshold = Math.max(20, Number(config.observe?.threshold ?? 200));
+  /* ⚠️ 一次最多喂多少条给模型（2026-11-28）：`lines` 有 12000 字上限，群聊短消息约 40 字 ⇒
+   *   300 条就吃满了。超出的**留在 pending**，下个窗口接着从最老的开始取 ✓ */
+  const BATCH_MAX = 300;
   if (!pending.length) return { ok: false, reason: '没有新消息' };
 
   // ⚠️⚠️ 2026-09-15 晚：**按群分开总结、分开写**。
@@ -602,17 +750,20 @@ export async function summarize(opts = {}) {
     if (!byGroup.has(g)) byGroup.set(g, []);
     byGroup.get(g).push(m);
   }
-  // ⚠️⚠️ 2026-09-17（用户：「最近消息太少了，再加个时间阈值就行了」）——
+  // ⚠️⚠️ 2026-09-17 曾经加过一条「最老一条超过 maxAgeMs 就总结」的时间兜底（6 小时）。
   //
-  //    **消息少的群永远攒不到 threshold**，那份群资料就永远不更新。
-  //    实测：752（主群）一天才一百多条，而 `pending` 只在内存、**重启就清零**，
-  //    结果它的群资料**从来没生成过**（连 `state/observe.json` 都不存在）——
-  //    用户截图来问「这个人喜欢喵喵喵没记下来」，就是这个原因。
+  //    🔴 **2026-11-28 删掉了**（用户：「删掉满 6 小时总结条件，只要条数满 20 条就总结，
+  //    如果没满的话条数累计到下次窗口再算，下次满了就直接把两个窗口的消息都总结好」）——
   //
-  //    所以补一条**时间兜底**：这一群里**最老的一条**超过 `maxAgeMs` 就总结，
-  //    哪怕只剩几条也总结。消息多的群照旧按条数触发，两条路互不影响。
-  const maxAgeMs = Math.max(60000, Number(config.observe?.maxAgeMs) || 6 * 3600 * 1000);
-  // 每群最小间隔：条数/时间任一条刚触发过一次，就不许马上再跑一遍。
+  //    真因：窗口间隔（22→04→10→16→22）**正好就是 6 小时**，而"最老一条"必然晚于
+  //    上次总结的时刻 ⇒ 到下一个窗口时它离 6 小时**总差那几分钟** ⇒ 60 秒一次的检查
+  //    全部静默跳过 ⇒ 整个窗口一次都不跑（2026-11-28 的 16:00 就是这么废掉的）。
+  //
+  //    ⇒ 现在**唯一判据 = 这个群攒够 `threshold` 条**：
+  //      · 没攒够 ⇒ 一条都不动，**累计到下一个窗口再算**（pending 一直落盘，重启也不丢）；
+  //      · 攒够了 ⇒ 把这个群**攒着的所有消息**一起总结（不是只取最后 threshold 条）✓
+  //    ⚠️ `config.observe.maxAgeMs` 从此不再被读（配置还留着，删不删无所谓）。
+  // 每群最小间隔：刚触发过一次的群不许马上再跑一遍。
   // 没有它时小群会在几分钟内反复总结同一批人，旧记忆被写成一堆重复碎片。
   const minGapMs = Math.max(60000, Number(config.observe?.minGapMs) || 30 * 60 * 1000);
   const nowMs = Date.now();
@@ -624,9 +775,7 @@ export async function summarize(opts = {}) {
       skipGap.push(gid);
       return false;
     }
-    if (list.length >= threshold) return true;
-    const oldest = list[0]?.at ?? nowMs;
-    return nowMs - oldest >= maxAgeMs;
+    return list.length >= threshold;
   });
   if (!jobs.length) {
     const most = Math.max(...[...byGroup.values()].map((l) => l.length));
@@ -634,7 +783,7 @@ export async function summarize(opts = {}) {
       ok: false,
       reason: skipGap.length
         ? `距上次总结还不到 ${Math.round(minGapMs / 60000)} 分钟（${skipGap.length} 个群在等）`
-        : `还没攒够（最多的一群 ${most}/${threshold} 条；或者等满 ${Math.round(maxAgeMs / 3600000)} 小时）`,
+        : `还没攒够（最多的一群 ${most}/${threshold} 条）—— 攒着，下个窗口再算`,
     };
   }
 
@@ -647,17 +796,26 @@ export async function summarize(opts = {}) {
   const harvestPhrases = [];
   try {
     for (const [gid, list] of jobs) {
+      /* ⚠️⚠️ 2026-11-28：**这一轮把这个群攒着的消息一起总结**（不是只取最后 20 条）——
+       *   用户：「如果没满的话条数累计到下次窗口再算，下次满了就直接把两个窗口的消息都总结好」。
+       *   原来 `list.slice(-threshold)` 只取**最后** threshold 条 ⇒ 更早的那些
+       *   **永远排不到队**（下一次还是取最后 20 条）⇒ pending 只增不减、老消息等于白攒 ✗
+       *   ⇒ 改成**从最老的开始**取，一次最多 `BATCH_MAX` 条（下面 `lines` 有 12000 字上限，
+       *     条数太多会被截掉却仍标记成"已处理"⇒ 必须用条数兜一道）✓
+       *   ⚠️ 超过 BATCH_MAX 的部分**留在 pending**，下个窗口接着来（顺序不会被跳过）✓ */
+      const batch = list.slice(0, BATCH_MAX);
       // 触发依据写进日志：以后"怎么又跑了一次"能直接从这几行看出来
       log.info(
-        `[观察] 群 ${gid || '(无群号)'} 开始总结：这批 ${list.length} 条，最老一条 ` +
+        `[观察] 群 ${gid || '(无群号)'} 开始总结：这批 ${batch.length}/${list.length} 条，最老一条 ` +
           `${Math.round((nowMs - (list[0]?.at ?? nowMs)) / 60000)} 分钟前，` +
-          `上次总结 ${stats.lastGroupAt?.[gid] ? Math.round((nowMs - stats.lastGroupAt[gid]) / 60000) + ' 分钟前' : '没有记录'}`,
+          `上次总结 ${stats.lastGroupAt?.[gid] ? Math.round((nowMs - stats.lastGroupAt[gid]) / 60000) + ' 分钟前' : '没有记录'}` +
+          (list.length > batch.length ? '（剩下的下个窗口接着来）' : ''),
       );
-      const batch = list.slice(-threshold);
       for (const m of batch) done.add(m);
       const file = targetFileFor(gid, list.some((m) => m.fromPrivate));
       const lines = batch
-        .map((m) => `${m.name}：${m.text}`)
+        /* ⚠️ 2026-11-28：每条前面贴 `[11月28日晚上]` —— 不然模型只能写「最近：xxx」✗ */
+        .map((m) => `[${stampOf(m.at)}] ${m.name}：${m.text}`)
         .join('\n')
         .slice(0, 12000);
 
@@ -677,7 +835,8 @@ export async function summarize(opts = {}) {
             return '';
           }
         })(),
-        `# 这批群聊记录（${batch.length} 条${gid ? `，群 ${gid}` : ''}）\n${lines}`,
+        `# 这批群聊记录（${batch.length} 条${gid ? `，群 ${gid}` : ''}）\n` +
+          `（每行前面的 [11月28日晚上] 是**那条消息的发送时间** —— 写「大事」时照它标时间）\n${lines}`,
       ].filter(Boolean).join('\n');
 
       const res = await collect(
@@ -732,7 +891,8 @@ export async function summarize(opts = {}) {
     }
 
     // 只清掉**这次真的处理过**的那些（别的群没攒够的要留着）
-    if (done.size) pending = pending.filter((m) => !done.has(m));
+      if (done.size) pending = pending.filter((m) => !done.has(m));
+  savePending(true);
     reloadKnowledge(); // 立刻生效，不用重启
     return { ok: true, added: totalAdded, groups: jobs.length, notes: harvest, phrases: harvestPhrases };
   } catch (e) {
@@ -742,6 +902,40 @@ export async function summarize(opts = {}) {
   } finally {
     running = false;
   }
+}
+
+/**
+ * 现在在不在「观察时段」里（2026-11-27 加）。
+ *
+ * 用户：「自动观察总结尽量集中一个时间，现在不是固定时间间隔总结吗，可以防止反复冲掉缓存」，
+ * 随后定成：「**每天四次固定时段，每个时段 20 分钟完全够了**，就算是本地模型总结一个群
+ * 最多也就一分钟」。
+ *
+ * 为什么：观察每跑一次就要打一次模型，本地只有一个 KV 槽 ⇒ 十几个群零星跑一天，
+ * 聊天缓存被反复顶掉 ✗ ⇒ 集中在少数几个短时段里批量跑完。
+ *
+ * @param {string} spec 单段 `04:00-04:20`，或多段（逗号/空格分隔）
+ *   `04:00-04:20,10:00-10:20`；支持跨夜 `23:00-23:20`
+ * @param {Date} [now]
+ * @returns {boolean} 解析不出来就当"在窗口内"（宁可跑，别把观察饿死）
+ */
+export function inObserveWindow(spec, now = new Date()) {
+  const raw = String(spec ?? '').trim();
+  if (!raw) return true;
+  const segs = raw.split(/[,，\s]+/).filter(Boolean);
+  const cur = now.getHours() * 60 + now.getMinutes();
+  const inOne = (s) => {
+    const m = String(s).match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+    if (!m) return true; // 写坏了就当它永不限制，别把观察饿死
+    const toMin = (h, mi) => Number(h) * 60 + Number(mi);
+    const from = toMin(m[1], m[2]);
+    const to = toMin(m[3], m[4]);
+    if (from === to) return true;
+    if (from < to) return cur >= from && cur < to;
+    // 跨夜：23:00-00:20 ⇒ 今天 23 点之后，或次日 00:20 之前
+    return cur >= from || cur < to;
+  };
+  return segs.some(inOne);
 }
 
 /**

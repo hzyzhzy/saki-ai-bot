@@ -127,6 +127,57 @@ export function listEntries() {
   return parseEntries(extractBlock(text));
 }
 
+/* ⚠️⚠️⚠️ 2026-11-28 加：**准则类**（用户：「说明白点就是行为准则其实可以做一套，
+ *   可以模仿 dsh 现有的 AGENTS.md 逻辑，然后在聊天时自动对准则文件增删改」→
+ *   定案「做 1」：只加准则区+预算+注入，不动现有知识区；入口就复用 `记笔记`）。
+ *
+ *   为什么走"主题前缀"而不是加个新参数：4B 少学一样东西就少错一次，
+ *   而「准则：」三个字它照写就行（跟「同一个主题覆盖」是同一套心智）✓
+ *
+ *   · 准则 = **每轮都读**（放进静态区，跟人设一起）⇒ 一定生效；
+ *   · 知识 = 照旧按"沾边"挑几条（`learnedText()`）⇒ 不占额度。
+ *   ⚠️ 放在静态区 ⇒ 改一次准则会掉一次缓存，改完就稳定（准则本来就不该老变）✓
+ */
+export const RULE_PREFIX = '准则：';
+/** 准则区硬预算（字）。超了她必须合并同类项才能再写 —— 返回提示，不硬删 ✓ */
+export const RULES_BUDGET = 1200;
+
+/** 现有全部**准则**条目（title 去掉前缀，body 保留） */
+export function ruleEntries() {
+  return listEntries()
+    .filter((e) => String(e.title ?? '').startsWith(RULE_PREFIX))
+    .map((e) => ({ key: String(e.title).slice(RULE_PREFIX.length).trim(), body: String(e.body ?? '') }));
+}
+
+/** 准则区字数（只算正文，标题那点固定开销忽略） */
+export function rulesChars() {
+  return ruleEntries().reduce((n, e) => n + e.key.length + e.body.length + 4, 0);
+}
+
+/**
+ * 拼成给模型看的一段（**每轮都注入**）。
+ * ⚠️ 不带 `## 准则：` 那么长的标记 —— 每条就一行 `- 主题：判据`，省 token ✓
+ */
+export function rulesText() {
+  const list = ruleEntries();
+  if (!list.length) return '';
+  /* ⚠️ 条目正文是 `是什么 / 什么时候用 / 别弄错 / 记于…` 那套三段式 ——
+   *   准则要**短**，只留「是什么」那句实质内容，其余按结构切掉 ✓ */
+  const squeeze = (body) =>
+    String(body ?? '')
+      .replace(/^是什么[：:]/, '')
+      .replace(/(?:什么时候用|别弄错)[：:][\s\S]*$/, '')
+      .replace(/>?\s*记于[^\n]*/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  return (
+    '\n# 你自己定下的规矩（**这些是你自己写的，每条都要照做**）\n' +  // ⚠️ 别写成"用户要求"
+    '（下面是你在聊天里一条条学到的行为准则。做不到就是明知故犯，比不知道更糟。）\n' +
+    list.map((e) => `- **${e.key}**：${squeeze(e.body)}`).join('\n') +
+    '\n'
+  );
+}
+
 /**
  * 这条知识跟当前这句话沾不沾边。
  *
@@ -291,25 +342,50 @@ const NOTE_PARTS = [
 
 /** 把一则笔记渲染成 markdown 正文（空的那几段直接不写） */
 export function renderNote(note = {}) {
-  return NOTE_PARTS.map(([k, label]) => {
+  const parts = NOTE_PARTS.map(([k, label]) => {
     const v = String(note[k] ?? '').trim();
     return v ? `${label}：${v}` : '';
-  })
-    .filter(Boolean)
-    .join('\n');
+  }).filter(Boolean);
+
+  /* ⚠️⚠️ 2026-11-27 加「记下来的日期 + 时效性」（用户：「记得笔记最好加上记下来的日期和
+   *   时效性说明，压缩时能够更有方向地压缩」）——
+   *
+   *   为什么必须有：`memory-compact.js` 每周压一次，代价是"删错 = 记忆丢了"。
+   *   而它的判据只能来自这则笔记自己写的东西 —— 没有日期和时效，它只能凭内容猜：
+   *   「观影会是 10 月 11 日」是哪一年的？现在还算不算数？⇒ 要么不敢删（越压越多），
+   *   要么删错（把还在用的东西丢了）✗
+   *   有了 `> 记于 2026-10-05 ｜ 时效：一次性`，它就能按时间直接判 ✓
+   *
+   *   格式固定成一行引用块，放在正文**最后**（放前面会把「是什么」挤下去）：
+   *     > 记于 2026-11-27 ｜ 时效：长期
+   * ⚠️ 只用 `>` 引用块、**不用括号** —— 括号那套 `sendText` 会当旁白剥掉（踩过） */
+  const meta = [];
+  const date = String(note.date ?? '').trim();
+  const shelf = String(note.shelf ?? '').trim();
+  if (date) meta.push(`记于 ${date}`);
+  if (shelf) meta.push(`时效：${shelf}`);
+  if (meta.length) parts.push(`> ${meta.join(' ｜ ')}`);
+
+  return parts.join('\n');
 }
 
 const NOTE_SYS = `你在整理一个 QQ 机器人的学习笔记：把群友刚教她的一条东西，
 写成她自己以后能看懂、能用上的一则笔记。
 
 只输出 JSON，不要别的话：
-{"topic":"短标题","what":"是什么","when":"什么时候用得上","warn":"容易搞错的地方","merge":"同一条已有笔记的标题"}
+{"topic":"短标题","what":"是什么","when":"什么时候用得上","warn":"容易搞错的地方","shelf":"时效","merge":"同一条已有笔记的标题"}
 
 判据：
 · topic 一眼能认出是什么事，20 字以内；别把原话整句搬过来。
 · what 一句话说清这件事（第三人称陈述，120 字以内）。
 · when 什么场合该想起它（80 字以内）；想不出就留空串。
 · warn 容易搞错的地方 / 以前踩过的坑（80 字以内）；没有就留空串。
+· shelf 这条**还能用多久**，只能填这四个词之一：
+  · 长期 = 一直有效（服务器规则、人的名字和身份、他的偏好和习惯、模组说明）
+  · 短期 = 这阵子有效（本周的安排、最近的状态、临时的计划）
+  · 一次性 = 只对某一个时间点有意义（明天要去考试、今晚几点上线、这周日的活动）
+  · 待定 = 看不出来
+  ⚠️ 拿不准就填「待定」，别为了好看硬填「长期」。
 · merge 若这条跟【已有笔记】里某一条其实是同一件事（换个说法，或是对它的更正），
   就填那条的标题，一字不差；不是同一件事就留空串。
 ⚠️ 他的话里没有的细节一个字都别加；拿不准就照原话写。`;
@@ -327,6 +403,11 @@ function parseNoteJson(raw, fallback) {
       what: String(o.what ?? '').trim().slice(0, 400) || fallback.what,
       when: String(o.when ?? '').trim().slice(0, 200),
       warn: String(o.warn ?? '').trim().slice(0, 200),
+      /* ⚠️ 只认这四个词（`NOTE_SYS` 里那套）；模型瞎写一个别的词就退回「待定」——
+       *   压缩那边按这四档判断，多一个野生档位等于没填 */
+      shelf: ['长期', '短期', '一次性', '待定'].includes(String(o.shelf ?? '').trim())
+        ? String(o.shelf).trim()
+        : fallback.shelf,
       merge: String(o.merge ?? '').trim().slice(0, 40),
     };
   } catch {
@@ -354,7 +435,15 @@ async function rewriteNote(topic, fact, existing = []) {
     user: `他教的：\n主题：${topic}\n内容：${fact}\n\n【已有笔记】\n${known}`,
     maxTokens: 320,
   });
-  return parseNoteJson(raw, { topic, what: fact, when: '', warn: '', merge: '' });
+  return parseNoteJson(raw, {
+    topic,
+    what: fact,
+    when: '',
+    warn: '',
+    merge: '',
+    date: now().slice(0, 10),
+    shelf: '待定',
+  });
 }
 
 /**
@@ -362,7 +451,16 @@ async function rewriteNote(topic, fact, existing = []) {
  * @param {(topic:string, fact:string, existing:Array)=>Promise<object>} [rewrite] 测试可以注入
  */
 async function makeNote(topic, fact, meta = {}) {
-  const fallback = { topic, what: fact, when: '', warn: '', merge: '' };
+  const fallback = {
+    topic,
+    what: fact,
+    when: '',
+    warn: '',
+    merge: '',
+    /* 改写失败也要有日期和时效 —— 宁可是「待定」，也不能没有 */
+    date: now().slice(0, 10),
+    shelf: '待定',
+  };
   try {
     const fn = typeof meta.rewrite === 'function' ? meta.rewrite : rewriteNote;
     const n = await fn(topic, fact, topicList());
@@ -402,12 +500,58 @@ export async function learn(topic, fact, meta = {}) {
     return { ok: false, error: 'learned.md 缺少标记行，已被破坏', topic: t };
   }
 
+  /* ⚠️⚠️⚠️ 2026-11-27 加**总量上限**（用户：「learned.md 改成记忆架构…一星期压缩一次」，
+   *   并同意加总上限）——
+   *
+   *   为什么必须有：这份笔记是**每轮全量注入**的（走 `knowledgeText({split:true})` 的
+   *   `volatile` → `kTail`）。lite 那边现在余量约 21,000 token，而实测这条：
+   *     · 2,506 字（17 条）≈ 1,630 token
+   *     · 余量够撑到约 32,000 字
+   *   ⇒ 不设上限的话，一直记下去迟早把 ctx 吃满（而且**每轮**都要付这份钱）✗
+   *
+   *   ⇒ 到 **8,000 字**就拒收（≈5,200 token，占余量的 25%，留足其它段的空间）。
+   *   ⚠️ 拒绝时**不是静默丢**：把「先压缩」这个动作明确告诉她，她可以自己压完再记 ✓
+   *   ⚠️ 覆盖同名主题时**不占新空间**（长度差不多），所以那条不拦——
+   *      真到上限了也允许她改/压缩，否则会卡死 ✗ */
+  const MAX_TOTAL = Math.max(2000, Number(meta?.maxTotal) || 8000);
+  const isOverwrite = parseEntries(extractBlock(text)).some((e) => e.title === t);
+  if (!isOverwrite) {
+    const used = extractBlock(text).length;
+    if (used + f.length > MAX_TOTAL) {
+      return {
+        ok: false,
+        error: `笔记总量到上限了（现在 ${used} 字 / 上限 ${MAX_TOTAL}）—— 先压缩旧的再记`,
+        topic: t,
+      };
+    }
+  }
+
+  /* ⚠️⚠️⚠️ 2026-11-28 加：**准则区单独一道预算**（1200 字）——
+   *   准则每条都会被**每轮**读到，比知识贵得多；而且它就该短。
+   *   ⚠️ 满了**不硬删**：返回一句"先合并同类项"，让她自己决定删哪条/合哪条 ✓
+   *   ⚠️ 覆盖同名准则不拦（改短了/改准了都该允许，否则卡死）✗ */
+  if (t.startsWith(RULE_PREFIX) && !isOverwrite) {
+    const used = rulesChars();
+    const add = t.length + f.length + 4;
+    if (used + add > RULES_BUDGET) {
+      return {
+        ok: false,
+        topic: t,
+        error:
+          `准则区满了（现在 ${used} 字 / 上限 ${RULES_BUDGET}）—— ` +
+          '先把两条意思近的合成一条、或者删掉已经不成立的，再记这条',
+      };
+    }
+  }
+
   const entries = parseEntries(extractBlock(text));
 
   // ⚠️⚠️ 2026-09-30：**先让模型判断这条该进哪一份**（用户要求
   //    「以后学习到的知识也直接通过模型自动分到不同资料库」）。
   //    分到专题库就直接写那边；说不清 / 分类失败 → 落 learned.md 当她的笔记。
-  const cat = await classify(t, f);
+  /* ⚠️ 2026-11-28：**准则不分类** —— 它是"她自己的行为守则"，
+   *   必须留在 `learned.md`（分类器可能把它塞进 `server-xxx.md` ⇒ 就进不了准则区 ✗） */
+  const cat = t.startsWith(RULE_PREFIX) ? 'other' : await classify(t, f);
   const target = TARGETS[cat] ?? TARGETS.other;
 
   if (target !== 'learned.md') {
@@ -443,8 +587,15 @@ export async function learn(topic, fact, meta = {}) {
 
   // ── 落 learned.md：写成一则笔记，同一件事合并进已有那条 ──────────────
   const note = await makeNote(t, f, meta);
-  const mergedInto = note.merge && entries.some((e) => e.title === note.merge) ? note.merge : '';
-  const title = mergedInto || note.topic || t;
+  /* ⚠️ 2026-11-29：**准则不参与"合并进已有主题"**（实测踩过：写「准则：接梗不是考试」
+   *   被 `note.merge` 并进了另一条「别总强调自己知道的事」⇒ 准则区里一条都没多出来 ✗） */
+  const mergedInto =
+    !t.startsWith(RULE_PREFIX) && note.merge && entries.some((e) => e.title === note.merge)
+      ? note.merge
+      : '';
+  /* ⚠️⚠️ 2026-11-29：准则的**主题名必须原样用 `t`** —— `makeNote()` 会让模型改写主题名，
+   *   实测它把「准则：接梗不是考试」改成了「接梗不是考试」⇒ 前缀一丢就进不了准则区 ✗ */
+  const title = mergedInto || (t.startsWith(RULE_PREFIX) ? t : note.topic || t);
   const idx = entries.findIndex((e) => e.title === title);
   const replacedOld = idx !== -1;
   const oldBody = replacedOld ? entries[idx].body : '';
@@ -620,4 +771,103 @@ export function forget(topic, meta = {}) {
 
 export function fileExists() {
   return existsSync(FILE);
+}
+
+/**
+ * **原样**写一条进 `learned.md`：不分类、不让模型改写。
+ *
+ * ⚠️ 为什么要单开一个（`learn()` 不是也能写吗）：`learn()` 要先调两次模型
+ *    （分类 + 整理成笔记），写一次就是两次往返；而**搜索结果**这种东西
+ *    「内容就是查到的那些字」，本来就不要模型再加工一遍 ——
+ *    多花的两次调用还会抢本地那个唯一的 KV 槽（主请求因此全量重算）✗
+ *
+ * ⚠️ 同名主题**覆盖**（不是追加）：搜索是"同一个问题，最新答案才有用"，
+ *    老答案留着只会占注入的字数。日期写在正文里，所以还看得出是哪天查的 ✓
+ *
+ * @param {string} topic 主题（同名覆盖）
+ * @param {string} fact 内容（原样落盘，不加工）
+ * @param {{by?:string, byName?:string, where?:string, groupId?:string,
+ *          date?:string, shelf?:string}} meta
+ *   `date` / `shelf` 不传就补当天 + 「待定」（每条笔记都要能看出"什么时候记的、还能用多久"，
+ *   压缩靠这个判断该不该删）
+ */
+export function appendRaw(topic, fact, meta = {}) {
+  const t = String(topic ?? '').trim();
+  const raw = String(fact ?? '').trim();
+  if (!t) return { ok: false, error: '主题为空', topic: t };
+  if (!raw) return { ok: false, error: '内容为空', topic: t };
+  if (t.length > 60) return { ok: false, error: '主题太长（限 60 字）', topic: t };
+
+  /* ⚠️ 元信息行（日期 + 时效）—— 已经带了就不重复加（调用方自己拼过就随它） */
+  const date = String(meta.date ?? '').trim() || now().slice(0, 10);
+  const shelf = String(meta.shelf ?? '').trim() || '待定';
+  const f = /^\s*>.*记于/m.test(raw) ? raw : `${raw}\n\n> 记于 ${date} ｜ 时效：${shelf}`;
+  if (f.length > MAX_FACT) return { ok: false, error: `内容太长（限 ${MAX_FACT} 字）`, topic: t };
+
+  const text = read();
+  const span = markerSpans(text);
+  if (span.beginEnd < 0 || span.endStart < 0) {
+    return { ok: false, error: 'learned.md 缺少标记行，已被破坏', topic: t };
+  }
+  const entries = parseEntries(extractBlock(text));
+  const idx = entries.findIndex((e) => e.title === t);
+
+  // ⚠️ 总量上限跟 `learn()` 同一套（有了每周压缩才敢一直写，见 `memory-compact.js`）
+  const MAX_TOTAL = 8000;
+  if (idx === -1) {
+    const used = extractBlock(text).length;
+    if (used + f.length > MAX_TOTAL) {
+      return {
+        ok: false,
+        error: `笔记总量到上限了（现在 ${used} 字 / 上限 ${MAX_TOTAL}）—— 先压缩旧的再记`,
+        topic: t,
+      };
+    }
+  }
+
+  const entry = { title: t, body: f };
+  if (idx !== -1) entries[idx] = entry;
+  else entries.push(entry);
+
+  const out = text.slice(0, span.beginEnd) + renderEntries(entries) + text.slice(span.endStart);
+  const v = validateFile(out);
+  if (!v.ok) return { ok: false, error: `写入前校验失败：${v.error}`, topic: t };
+
+  write(out);
+  insertChangeLog(`- ${now()} **${idx !== -1 ? '覆盖' : '新增'}**「${t}」 by ${meta.byName ?? meta.by ?? '?'} → learned.md（原样）`);
+  log.info(`learned.md ${idx !== -1 ? '覆盖' : '新增'}原始笔记「${t}」（${f.length} 字）`);
+  return { ok: true, replaced: idx !== -1, topic: t, file: 'learned.md' };
+}
+
+/**
+ * 用一整批条目**替换** BEGIN/END 之间的正文（每周压缩用）。
+ *
+ * ⚠️ 为什么单开一个（而不是让调用方自己拼文件）：`write()` 里有**备份 + 原子写**，
+ *    而标记行的定位只在这里面才对（`markerSpans` 按整行认）。外面拼字符串很容易
+ *    把 `<!-- LEARNED:BEGIN -->` 的说明文字也当成标记 ⇒ 写入后条目全丢 ✗
+ * ⚠️ 写之前先 `validateFile()`：压缩是**模型给的文本**，宁可整批不写，也不能写进一份
+ *    解析不出条目的文件（那等于把她的记忆清空）✗
+ *
+ * @param {Array<{title:string, body:string}>} entries
+ * @returns {{ok:boolean, before?:number, after?:number, entries?:number, error?:string}}
+ */
+export function rewriteEntries(entries) {
+  const list = (Array.isArray(entries) ? entries : [])
+    .map((e) => ({ title: String(e?.title ?? '').trim(), body: String(e?.body ?? '').trim() }))
+    .filter((e) => e.title && e.body);
+  if (!list.length) return { ok: false, error: '压缩结果一条都不剩了，不敢写（按"没压成"处理）' };
+
+  const text = read();
+  const span = markerSpans(text);
+  if (span.beginEnd < 0 || span.endStart < 0) {
+    return { ok: false, error: 'learned.md 缺少标记行，不敢覆盖' };
+  }
+  const body = renderEntries(list);
+  const next = text.slice(0, span.beginEnd) + body + text.slice(span.endStart);
+  const v = validateFile(next);
+  if (!v.ok) return { ok: false, error: `压缩结果不合格：${v.error}` };
+
+  const before = extractBlock(text).length;
+  write(next);
+  return { ok: true, before, after: body.length, entries: list.length };
 }

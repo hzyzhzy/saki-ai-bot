@@ -12,7 +12,7 @@
  *   | ② | `state/recent.json`（记**对方号**的话，`recent.remember()`） | 2026-10-26 补的 |
  *   | ③ | `state/quest.json`（**剧情记录**：`pending` / `stages[].replies` / `interludes`） | **一条都没管** ✗ ← 用户报的就是这条 |
  *
- *   实证：`/byGroup/1131801543/recent/5/stages/3/replies/0/text` = 「行，就按这个来，等我一下（」
+ *   实证：`/byGroup/200000010/recent/5/stages/3/replies/0/text` = 「行，就按这个来，等我一下（」
  *   ⇒ `advance()` 每一段都把它喂给模型 ⇒ 两个号开始互相接：
  *      「又等我一下？」「行，那我等你（」—— 群里看着像两个复读机 ✗✗
  *

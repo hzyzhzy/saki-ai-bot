@@ -166,6 +166,11 @@ function looseKind(t) {
 /** {status:'none'|'eating'|'done', at:number, until:number, what:string, source:string} */
 let state = { status: 'none', at: 0, until: 0, what: '', source: '' };
 
+/* ⚠️ 2026-11-30 加：**今天三顿各吃了什么**（模型生成，不是她那句话的原文）。
+ *   { date:(今天), breakfast:{what,at}, lunch:{what,at}, dinner:{what,at} }
+ *   —— 跟 `state` 存在同一个 json 里，省一个文件 ✓ */
+let meals = { date: '', breakfast: null, lunch: null, dinner: null };
+
 export function reload() {
   try {
     if (!existsSync(STATE_FILE)) return;
@@ -178,6 +183,15 @@ export function reload() {
       what: String(j?.what ?? ''),
       source: String(j?.source ?? ''),
     };
+    const mj = j?.meals
+    if (mj && typeof mj === 'object') {
+      meals = {
+        date: String(mj.date ?? ''),
+        breakfast: mj.breakfast && mj.breakfast.what ? { what: String(mj.breakfast.what), at: Number(mj.breakfast.at) || 0 } : null,
+        lunch: mj.lunch && mj.lunch.what ? { what: String(mj.lunch.what), at: Number(mj.lunch.at) || 0 } : null,
+        dinner: mj.dinner && mj.dinner.what ? { what: String(mj.dinner.what), at: Number(mj.dinner.at) || 0 } : null,
+      };
+    }
   } catch (e) {
     log.debug(`吃饭状态读取失败（当作没吃）：${e.message}`);
     state = { status: 'none', at: 0, until: 0, what: '', source: '' };
@@ -188,7 +202,7 @@ function save() {
   try {
     mkdirSync(STATE_DIR, { recursive: true });
     const tmp = `${STATE_FILE}.tmp`;
-    writeFileSync(tmp, JSON.stringify(state, null, 0), 'utf8');
+    writeFileSync(tmp, JSON.stringify({ ...state, meals }, null, 0), 'utf8');
     renameSync(tmp, STATE_FILE);
   } catch (e) {
     log.debug(`吃饭状态写盘失败：${e.message}`);
@@ -291,6 +305,14 @@ export function hint(now = Date.now()) {
   if (!enabled()) return '';
   const s = current(now);
   if (s.status === 'none') return '';
+  /* ⚠️ 优先用**模型生成的**"这一顿吃了什么"；没有才退回旧的原话（老数据） */
+  const tm = todayMeals(now)
+  const 名 = { breakfast: '早饭', lunch: '午饭', dinner: '晚饭' }
+  const 此刻这顿 = (tm[slotNow(now)] && tm[slotNow(now)].what) || ''
+  const 今天吃过的 = Object.keys(名)
+    .filter((k) => tm[k] && tm[k].what)
+    .map((k) => `${名[k]}${tm[k].what}`)
+    .join('；')
 
   if (s.status === 'eating') {
     const left = Math.max(0, Math.round((s.until - now) / 60000));
@@ -300,7 +322,7 @@ export function hint(now = Date.now()) {
       `你 ${agoText(now - s.at)}开始吃的，估计还要 ${left} 分钟左右。`,
       // ⚠️ 2026-09-18：把"吃了什么"也给她（存的是她那句话的原文）——
       //    不然群友问"你吃的什么"，她只能现编一个。
-      ...(s.what ? [`你当时说的是：「${s.what}」—— 有人问吃的什么就照这个说，别另编一个。`] : []),
+      ...(此刻这顿 ? [`这一顿你吃的是：**${此刻这顿}** —— 有人问吃的什么就照这个说。`] : []),
       '⚠️ 这期间有人叫你一起吃饭 / 问你在干嘛 → 直说**正在吃**，**别又答应一顿**。',
       '⚠️ 别人问你别的（正事、服务器、聊天）照样答，吃饭只影响"要不要再吃一顿"这件事。',
     ].join('\n');
@@ -310,7 +332,7 @@ export function hint(now = Date.now()) {
     '## 🍚 你今天已经吃过饭了',
     '',
     `你 ${agoText(now - s.at)}吃的。`,
-    ...(s.what ? [`你当时说的是：「${s.what}」—— 有人问吃的什么就照这个说，别另编一个。`] : []),
+    ...(今天吃过的 ? [`今天吃过的：${今天吃过的} —— 有人问吃了什么就照着说。`] : []),
     '⚠️ 有人现在叫你一起吃饭 → 可以说**刚吃过 / 不饿**，或者说"陪你坐会儿" ——',
     '  **但别再答应吃一顿**（同一顿吃两次，群友会觉得你没记性）。',
     '⚠️ 但**这不是万能的**：如果对方明说是**下一顿**（早饭 / 午饭 / 晚饭、或者已经隔了很久），',
@@ -318,6 +340,129 @@ export function hint(now = Date.now()) {
   ].join('\n');
 }
 
+/** 本地日期 YYYY-MM-DD —— ⚠️ 别用 toISOString()，那是 UTC，凌晨会算成前一天 */
+function 本地日(now = Date.now()) {
+  const d = new Date(now)
+  return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-')
+}
+
+/** 现在该吃哪一顿（早 6-10 / 中 11-15 / 晚 17-21） */
+export function slotNow(now = Date.now()) {
+  const h = new Date(now).getHours()
+  if (h >= 6 && h < 10) return 'breakfast'
+  if (h >= 11 && h < 15) return 'lunch'
+  if (h >= 17 && h < 21) return 'dinner'
+  return ''
+}
+
+/** 今天这三顿现在都记了什么（给状态机页/提示词用） */
+export function todayMeals(now = Date.now()) {
+  const d = 本地日(now)
+  if (meals.date !== d) return { date: d, breakfast: null, lunch: null, dinner: null }
+  return { ...meals }
+}
+
+let planning = false
+
+/**
+ * 到饭点就生成**这一顿吃了什么**（走云端轻调用，一天最多三次）。
+ * 参照官方外传《祥子家的晚餐》的调子：离开富裕的家、自己打工、省吃俭用，
+ * 但**意外地乐在其中** —— 简朴，却被她弄得很认真。
+ * @returns {Promise<boolean>} 有没有真的生成
+ */
+export async function planMeal({ context = "", personaHint = "", force = false, slot: wantSlot = "" } = {}) {
+  if (planning) return false
+  if (config.meal?.aiPlan === false) return false
+  const now = Date.now()
+  /* `force` 只给测试/手动补用（不在饭点也能生成一顿），平时别传 ✓ */
+  const slot = force ? wantSlot || slotNow(now) || 'dinner' : slotNow(now)
+  if (!slot) return false
+  const d = 本地日(now)
+  if (meals.date !== d) meals = { date: d, breakfast: null, lunch: null, dinner: null }
+  if (meals[slot]) return false
+  planning = true
+  try {
+    const { phrase } = await import('./llm.js')
+    const 名 = { breakfast: '早饭', lunch: '午饭', dinner: '晚饭' }[slot]
+    const sys = [
+      '你在替一个角色写「这一顿她吃了什么」。只输出那一行内容，不要解释、不要引号。',
+      '她的处境（官方外传《祥子家的晚餐》那个调子）：离开富裕的家、自己打工、省吃俭用，',
+      '但**意外地乐在其中** —— 简朴，却被她弄得很认真、有点小讲究。',
+      '要求：',
+      '- **写具体吃了什么**（什么东西 + 怎么来的：自己做 / 便利店打折 / 剩的 / 打工店里带的）',
+      '- 符合她的经济状况：便宜、凑合，但不寒酸到可怜',
+      '- 🚫 别写「随便吃了点」「对付了一口」这种空话 —— 群里问她吃了什么，要答得出来',
+      '- 30 字以内，一句话，第一人称的口气（不用加「我」开头也行）',
+    ].join('\n')
+    const user = [
+      personaHint ? `你是谁：${personaHint}` : '',
+      `现在是 ${new Date(now).toTimeString().slice(0, 5)}，要写的是**${名}**。`,
+      context ? `今天发生的事：\n${String(context).slice(0, 400)}` : '',
+      Object.keys(名).filter((k) => meals[k] && meals[k].what).length
+        ? `今天已经写过的：${Object.keys(名).map((k) => (meals[k] && meals[k].what ? `${名[k]}${meals[k].what}` : '')).filter(Boolean).join('；')}`
+        : '',
+      '⚠️ 别跟今天已经写过的那顿重复（换一样东西/换一种弄法）',
+      '写她这一顿吃了什么。',
+    ]
+      .filter(Boolean)
+      .join('\n')
+    const raw = await phrase({ system: sys, user, maxTokens: 120, timeoutMs: 15000 })
+    const what = String(raw || '')
+      .replace(/^["「『]|["」』]$/g, '')
+      .split('\n')[0]
+      .trim()
+      .slice(0, 60)
+    if (!what) {
+      log.warn('[吃饭] 模型没写出来（这一顿先空着）')
+      return false
+    }
+    meals[slot] = { what, at: now }
+    save()
+    log.info(`[吃饭] 今天的${{ breakfast: '早饭', lunch: '午饭', dinner: '晚饭' }[slot]}：${what}`)
+    return true
+  } catch (e) {
+    log.debug(`[吃饭] 生成失败（忽略）：${e.message}`)
+    return false
+  } finally {
+    planning = false
+  }
+}
+
+/**
+ * **外部**告诉她"这一顿吃了什么"（对话里对方说「带你去吃火锅」、日常事件写「被同事拉去吃面」）。
+ * ⚠️ 会覆盖 `planMeal()` 自动生成的那份 —— 真实发生的事优先于"估的" ✓
+ */
+export function setMeal({ what = "", status = "done", at = Date.now(), source = "" } = {}) {
+  const w = String(what || "").trim().slice(0, 60)
+  if (!w) return false
+  const d = 本地日(at)
+  if (meals.date !== d) meals = { date: d, breakfast: null, lunch: null, dinner: null }
+  const slot = slotNow(at) || 'dinner'
+  meals[slot] = { what: w, at }
+  state = { status: status === "eating" ? "eating" : "done", at, until: 0, what: w, source }
+  save()
+  log.info(`[吃饭] 从对话/事件里记到一顿（${source || "?"}）：${w}`)
+  return true
+}
+
+/** 给**极简提示词**用的一行版："早饭X；午饭Y；晚饭Z"（没有就空串） */
+export function brief(now = Date.now()) {
+  try {
+    const t = todayMeals(now)
+    const 名 = { breakfast: '早饭', lunch: '午饭', dinner: '晚饭' }
+    const rows = Object.keys(名)
+      .filter((k) => t[k] && t[k].what)
+      .map((k) => `${名[k]}${t[k].what}`)
+    if (!rows.length) {
+      const s = current(now)
+      if (s.status === 'eating') return '正在吃（还没说吃了什么）'
+      return ''
+    }
+    return rows.join('；')
+  } catch {
+    return ''
+  }
+}
 /** 给管理界面/自检看 */
 export function status(now = Date.now()) {
   const s = current(now);

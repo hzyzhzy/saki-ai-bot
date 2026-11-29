@@ -32,13 +32,13 @@ import { Agent, fetch as undiciFetch } from 'undici';
  */
 const localAgent = new Agent();
 const localFetch = (url, opts = {}) => undiciFetch(url, { ...opts, dispatcher: localAgent });
-import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, unlinkSync, statSync, copyFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, unlinkSync, statSync, copyFileSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, extname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import yaml from 'js-yaml';
 
-import { config, reloadConfig, validate, ROOT, CONFIG_FILE, KNOWLEDGE_DIR, knowledgePrivateDir, paramsFor, personaDir, personaId, ACCOUNT, SHARED_SECTIONS } from './config.js';
+import { config, reloadConfig, validate, ROOT, CONFIG_FILE, KNOWLEDGE_DIR, knowledgePrivateDir, paramsFor, personaDir, personaId, ACCOUNT, SHARED_SECTIONS, stateDir } from './config.js';
 // ⚠️ 2026-10-07 多 QQ 号：账号目录（`accounts/<QQ>.yml`）的读写都走它。
 //    ⚠️ 这个文件导入它**不构成环** —— `accounts.js` 只依赖 node 内建 + js-yaml。
 import * as accounts from './accounts.js';
@@ -338,8 +338,90 @@ function readBody(req, limit = MAX_UPLOAD) {
 }
 
 /** 读 JSON 请求体（2026-10-22 加：B站投稿设置页用它） */
-async function readJson(req) {
-  const buf = await readBody(req, 2 * 1024 * 1024);
+/**
+ * ⚠️ 2026-11-27 加（用户：「加一个定时任务页面，所有定时任务和参数都显示在那个页面」）——
+ * 系统自己排的那批**固定节奏**（不是她排的），给界面「定时任务」页做一览。
+ * ⚠️ 参数全从 `config` **现读**（改了配置这里跟着变）；缺哪段就跳过，不硬编默认值 ✗
+ */
+function schedSystem() {
+  const out = [];
+  const add = (name, when, hint, on) => out.push({ name, when, hint, on: on !== false });
+  const c = config ?? {};
+  try {
+    const L = c.life ?? {};
+    add(
+      '日常事件（她的一天）',
+      `每天 ${L.minPerDay ?? 3}~${L.maxPerDay ?? 3} 条 · ${L.startHour ?? 7} 点到 ${L.endHour ?? 24} 点之间`,
+      `每 ${Math.round((L.checkIntervalMs ?? 300000) / 60000)} 分钟看一次；两条之间至少隔 ${Math.round((L.cooldownMs ?? 5400000) / 60000)} 分钟`,
+      L.enable !== false,
+    );
+  } catch {}
+  try {
+    const O = c.observe ?? {};
+    add(
+      '群友观察（群里的印象）',
+      `攒够 ${O.threshold ?? 200} 条 或 最老一条超过 ${Math.round((O.maxAgeMs ?? 21600000) / 3600000)} 小时`,
+      `每 ${Math.round((O.checkIntervalMs ?? 60000) / 60000)} 分钟看一次；同一个群至少隔 ${Math.round((O.minGapMs ?? 1800000) / 60000)} 分钟`,
+      O.enable !== false,
+    );
+    if (O.compress?.enable !== false) {
+      add(
+        '群记忆压缩',
+        `每 ${Math.round((O.compress?.checkIntervalMs ?? 43200000) / 3600000)} 小时看一次`,
+        `同一个文件至少隔 ${Math.round((O.compress?.minIntervalMs ?? 43200000) / 3600000)} 小时才压一次`,
+        true,
+      );
+    }
+  } catch {}
+  try {
+    const D = c.diary ?? {};
+    add(
+      '日记（她自己写今天）',
+      `每天 ${D.at ?? '23:40'}`,
+      '材料不够就不写；落在 knowledge/accounts/<QQ>/diary/',
+      D.enable !== false,
+    );
+  } catch {}
+  try {
+    const Q = c.qzone ?? {};
+    add(
+      'QQ 空间说说',
+      `每天最多 ${Q.maxPerDay ?? 3} 条 · 两条至少隔 ${Math.round((Q.cooldownMs ?? 7200000) / 60000)} 分钟`,
+      `每 ${Math.round((Q.checkIntervalMs ?? 1800000) / 60000)} 分钟看一次有没有料`,
+      Q.enable !== false,
+    );
+  } catch {}
+  try {
+    const B = c.biliComments ?? {};
+    add(
+      'B站评论回复',
+      `每 ${B.checkEveryMinutes ?? 1} 分钟看一次 · 一次最多回 ${B.maxPerRun ?? 3} 条`,
+      `只看 ${B.sinceHours ?? 48} 小时内的评论`,
+      B.enable !== false,
+    );
+  } catch {}
+  try {
+    const Qs = c.quest ?? {};
+    add(
+      '二级剧情',
+      `每周最多 ${Qs.maxPerWeek ?? 3} 次 · 每次 ${Qs.maxStages ?? 10} 阶段`,
+      `每 ${Math.round((Qs.checkIntervalMs ?? 60000) / 60000)} 分钟看一次`,
+      Qs.enable === true,
+    );
+  } catch {}
+  try {
+    const Ba = c.balance ?? {};
+    add(
+      '余额检查',
+      `每 ${Math.round((Ba.checkIntervalMs ?? 120000) / 60000)} 分钟查一次`,
+      `见底档 ${Ba.critical ?? 2} 元时私聊主人`,
+      Ba.enable !== false,
+    );
+  } catch {}
+  return out;
+}
+
+async function readJson(req) {  const buf = await readBody(req, 2 * 1024 * 1024);
   const s = buf.toString('utf8').trim();
   if (!s) return {};
   return JSON.parse(s);
@@ -945,6 +1027,41 @@ const routes = {
    *     · 当前这个号是不是在用本地模型（isLiteActive + active provider）
    *   ⚠️ 参数**只读**：真改了要重启 llama-server 才生效，所以卡片上写清"改哪一行"
    *      （`tools/local-model.mjs` 的 CONFIG），不做"界面上改完立刻重启"那种会把人搞迷糊的东西 ✓ */
+  /* ⚠️⚠️ 2026-11-27 加（用户：「重启的时候能不能不要打断模型的生成过程」）——
+   *   重启是硬杀进程，正在生成的回复会断在半句。⇒ 给重启脚本一个判据：
+   *   `busy > 0` 就先等（最多 30 秒），等空了再杀。
+   *   ⚠️ 数的是 `llm.js` 的 `ACTIVE_CALLS` —— **所有**模型调用
+   *      （主聊天 / 说话判断 / 识图 / 润色 / 总结）都算进去了 ✓
+   *   ⚠️ 只读、无副作用，可高频轮询 ✓ */
+    /* ⚠️ 2026-11-30 加（用户：「加一个状态机页，显示 bot 所有状态机的数据」）——
+   *   把散在 state/*.json 里的「有阶段 / 有队列 / 有计时」的东西汇总成一张图。
+   *   ⚠️ 纯只读（可以随便刷新）；读的是**当前号**的 state 目录，多号各看各的。
+   *   ⚠️ 明细和提炼都在 src/state-machines.js，这里只负责把它吐出来。 */
+  'GET /api/machines': async (_req, res, url) => {
+    try {
+      const sm = await import('./state-machines.js');
+      const acc = String(url?.searchParams?.get('acc') ?? '').replace(/\D/g, '');
+      const 主目录 = join(ROOT, 'state');
+      const 号目录 = acc ? join(主目录, 'accounts', acc) : '';
+      const dir = 号目录 && existsSync(号目录) ? 号目录 : 主目录;
+      const d = sm.snapshot(dir);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(JSON.stringify(d));
+    } catch (e) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(JSON.stringify({ error: String(e?.message || e) }));
+    }
+  },
+'GET /api/busy': async (_req, res) => {
+    try {
+      const L = await import('./llm.js');
+      send(res, 200, { ok: true, busy: L.activeCalls() });
+    } catch (e) {
+      send(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  },
+
   'GET /api/local-model': async (_req, res) => {
     try {
       const lm = await import('../tools/local-model.mjs');
@@ -1045,14 +1162,70 @@ const routes = {
           }
         } catch {}
       }
-      send(res, 200,
-        ts.snapshot({
-          // ⚠️ 工作模式关着的号：不显示那 12 个工作模式工具（它们在这个号上根本用不到）✓
-          workEnabled,
-        }),
-      );
+      const snap = ts.snapshot({
+        // ⚠️ 工作模式关着的号：不显示那 12 个工作模式工具（它们在这个号上根本用不到）✓
+        workEnabled,
+      });
+      /* ⚠️⚠️ 2026-11-27 加（用户：「点一下那个工具卡片，展开对应那个工具的工具定义，可以直接修改」）——
+       *   定义直接取自 `tools-fc.js` 的 `TOOLS`（`toolDefs()`），覆盖状态取自
+       *   `state/tools-override.json` ⇒ 页面和模型用的**是同一份**，不会再分叉 ✓
+       *   工作模式那 10 个不在 `TOOLS` 里（走 `private-work.js`）⇒ `editable:false`，只展示不能改 */
+      try {
+        const fc = await import('./tools-fc.js');
+        const defs = new Map(fc.toolDefs().map((d) => [d.cn, d]));
+        snap.list = snap.list.map((x) => {
+          const d = defs.get(x.name);
+          return {
+            ...x,
+            editable: !!d,
+            enName: d?.name ?? '',
+            descDefault: d?.descDefault ?? '',
+            overridden: !!d?.overridden,
+            params: d?.params ?? [],
+          };
+        });
+        snap.editable = snap.list.filter((x) => x.editable).length;
+      } catch (e) {
+        log.debug('[工具页] 取工具定义失败：' + e.message);
+      }
+      send(res, 200, snap);
     } catch (e) {
       // ⚠️ 这个响应对象**不是 express**（没有 `res.status`）⇒ 只能 `res.json` ✓
+      send(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  },
+
+  /* ⚠️⚠️ 2026-11-27 加：**改工具的说明文字**（界面上点卡片展开就能改）——
+   *   落在 `state/tools-override.json`，键是中文名（`cn`，稳定标识）：
+   *     { "查服务器": { "desc": "……" } }
+   *   `tools-fc.js` 按 mtime 热重载 ⇒ 保存完**不用重启**，下一轮请求就用新的 ✓
+   *   ⚠️ 只许改 `desc`：`name` / `params` 跟 `runReadTool` 的白名单和参数映射绑死，改错就调不动 ✗
+   *   ⚠️ 传空字符串 = 删掉覆盖、恢复源码里的默认说明 ✓ */
+  'POST /api/tools/defs': async (req, res) => {
+    try {
+      const b = JSON.parse((await readBody(req)).toString('utf8'));
+      const cn = String(b.cn ?? '').trim();
+      const desc = typeof b.desc === 'string' ? b.desc : null;
+      if (!cn) return send(res, 400, { ok: false, error: '缺 cn（工具中文名）' });
+      const fc = await import('./tools-fc.js');
+      const hit = fc.toolDefs().find((d) => d.cn === cn);
+      if (!hit) return send(res, 404, { ok: false, error: `没有「${cn}」这个工具` });
+
+      const p = join(ROOT, 'state', 'tools-override.json');
+      let cur = {};
+      try {
+        cur = JSON.parse(readFileSync(p, 'utf8')) || {};
+      } catch {}
+      const restore = desc === null || !desc.trim();
+      if (restore) delete cur[cn];
+      else cur[cn] = { ...(cur[cn] ?? {}), desc };
+      writeFileSync(p, JSON.stringify(cur, null, 2), 'utf8');
+      log.info(
+        `[工具] 「${cn}」的说明${restore ? '恢复默认' : `改成自定义（${desc.length} 字）`}` +
+          `｜下一轮请求生效，不用重启`,
+      );
+      send(res, 200, { ok: true, cn, restored: restore });
+    } catch (e) {
       send(res, 500, { ok: false, error: String(e?.message ?? e) });
     }
   },
@@ -4275,6 +4448,280 @@ const routes = {
    *    单独一个接口是因为它按"记忆"归类（群记忆 / 主人与熟人 / 学过的 / 私聊记忆），
    *    而 `/api/knowledge/list` 是按"知识库"归类（还混着服务器知识、人设、动画库）。
    *    ⚠️ 读写**复用** `GET/POST /api/knowledge` —— 那条路已经带了备份、learned 格式校验、热重载 ✓ */
+  /* ⚠️⚠️ 2026-11-27 加（用户：「加一个定时任务页面，所有定时任务和参数都显示在那个页面，
+   *   并且可以手动修改和删除，放在功能组」）——
+   *   `items` = **她排的**提醒/关注（可改可删）；`system` = 系统固定节奏（只读一览）。 */
+  'GET /api/sched/list': async (_req, res) => {
+    try {
+      const rm = await import('./remind.js');
+      return send(res, 200, {
+        ok: true,
+        items: rm.listAll(),
+        system: schedSystem(),
+        status: rm.status(),
+        path: rm.path(),
+      });
+    } catch (e) {
+      return send(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  },
+
+  'POST /api/sched/update': async (req, res) => {
+    try {
+      const b = await readJson(req);
+      const id = Number(b?.id) || 0;
+      if (!id) return send(res, 400, { ok: false, error: '没给 id' });
+      const rm = await import('./remind.js');
+      const patch = {};
+      if (b.at !== undefined && b.at !== null && b.at !== '') {
+        const t = Number(b.at);
+        if (!Number.isFinite(t) || t <= 0) {
+          return send(res, 400, { ok: false, error: '时间填得不对（要毫秒时间戳）' });
+        }
+        patch.at = t;
+      }
+      if (b.what !== undefined) patch.what = String(b.what ?? '');
+      if (b.mention !== undefined) patch.mention = b.mention === true || b.mention === 1;
+      if (b.again !== undefined) patch.again = b.again === true || b.again === 1;
+      const r = rm.amend(id, patch);
+      return send(res, r.ok ? 200 : 400, r);
+    } catch (e) {
+      return send(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  },
+
+  'POST /api/sched/delete': async (req, res) => {
+    try {
+      const b = await readJson(req);
+      const id = Number(b?.id) || 0;
+      if (!id) return send(res, 400, { ok: false, error: '没给 id' });
+      const rm = await import('./remind.js');
+      const ok = rm.cancel(id);
+      return send(res, ok ? 200 : 404, ok ? { ok: true } : { ok: false, error: '没找到这条' });
+    } catch (e) {
+      return send(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  },
+
+  'POST /api/sched/clear-sent': async (_req, res) => {
+    try {
+      const rm = await import('./remind.js');
+      const n = rm.clearSent();
+      return send(res, 200, { ok: true, removed: n });
+    } catch (e) {
+      return send(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  },
+
+  /* ⚠️⚠️ 2026-11-27 加（用户：「在记忆页面加一个可视化容量面板，全量和本地都做，
+   *   要能看清每个分类的比例」）——
+   *   返回两套：`lite`（极简提示词，本地模型走它）和 `full`（全量知识库）。
+   *   每个分类给 chars，前端按占比画横条；另给本地上下文的 token 上限做参照 ✓ */
+  'GET /api/memory/capacity': async (req, res) => {
+    try {
+      const k = await import('./knowledge.js');
+      const ph = await import('./phrases.js');
+      const pl = await import('./prompt-lite.js');
+
+      // 群号：优先按前端带上来的，其次主群
+      const q = String(req?.url ?? '');
+      const mGid = /[?&]gid=(\d+)/.exec(q);
+      const gid = mGid ? mGid[1] : String(config.chat?.group ?? '');
+      const acct = String(req?.headers?.['x-saki-account'] ?? '').trim() || displayId();
+
+      const stats = k.knowledgeStats();
+
+      /* ⚠️ 大类归并（用户：「旁边的分类太乱了，居然还按群号分类」）——
+       *   原来 22 类平铺，光「群记忆 <群号>」就占 5 行，图例比罐子还高 ✗
+       *   ⇒ 每项带一个 `group`，界面只画 6 个大类；文件级的明细留在 tooltip 里 ✓ */
+      const groupOf = (name, kind) => {
+        const n = String(name ?? '');
+        if (kind === 'phrases') return '口癖库';
+        if (kind === 'group') return '群记忆';
+        if (/group-memory/.test(n)) return '群记忆';
+        if (kind === 'persona' || /^persona/.test(n)) return '人设';
+        if (/^server-/.test(n)) return '服务器';
+        if (/^(owner|friends|relationship|nicknames|cast)/.test(n)) return '人际';
+        if (/^anime\//.test(n)) return '动画';
+        return '其它';
+      };
+      /* token 估算：中文实测 ≈ 1.55 字/token（lite 51,649 字 ≈ 33k token）——
+       * ⚠️ 是**估**，界面上要标「≈」，别当精确值用 */
+      const estTok = (chars) => Math.round(Number(chars || 0) / 1.55);
+
+      // 全量：知识库各文件 + 群资料 + 口癖库（单独一段） + 拼出来的总长
+      const fullPartsBase = [];
+      for (const f of stats.fileSizes ?? []) {
+        fullPartsBase.push({ name: f.name, chars: f.chars, kind: 'knowledge', group: groupOf(f.name, 'knowledge') });
+      }
+      for (const g of stats.groupFiles ?? []) {
+        fullPartsBase.push({
+          name: `群记忆 ${g.groupId}`, chars: g.chars, kind: 'group', group: '群记忆',
+        });
+      }
+      let phrasesChars = 0;
+      try {
+        phrasesChars = String(ph.phrasesBlock() ?? '').length;
+      } catch {}
+      if (phrasesChars) {
+        fullPartsBase.push({ name: '口癖库（动态）', chars: phrasesChars, kind: 'phrases', group: '口癖库' });
+      }
+
+      let fullTotal = 0;
+      try {
+        // ⚠️ `knowledgeText()` 收的是**对象**（`{groupId}`），直接传字符串它读不到群号
+        const t = k.knowledgeText({ groupId: String(gid ?? '') });
+        fullTotal = String(t ?? '').length;
+      } catch (e) {
+        log.debug('[容量面板] 拼全量提示词失败：' + e.message);
+      }
+
+      // lite：总长现算；分类按"数据源"给（人设/群记忆/口癖 + 工具/历史/输出，见下面那段）
+      let liteText = '';
+      try {
+        liteText = String(pl.buildLitePrompt({ accountId: acct, owner: true, ownerName: '' }) ?? '');
+      } catch (e) {
+        log.debug('[容量面板] 拼 lite 提示词失败：' + e.message);
+      }
+      const liteTotal = liteText.length;
+
+      // lite 里能独立量出来的几块（剩下的归"人设 + 状态块"）
+      let litePhrases = 0;
+      try {
+        litePhrases = String(ph.phrasesBlock() ?? '').length;
+      } catch {}
+      /* ⚠️ lite 只注入**当前群**那一份群记忆（全量才是所有群都算）——
+       *   一律按全部群求和会把比例算得虚高 ✗ */
+      const liteGroupChars = (stats.groupFiles ?? [])
+        .filter((g) => String(g.groupId) === String(gid))
+        .reduce((n, g) => n + g.chars, 0);
+
+      const litePartsBase = [
+        { name: '口癖库', chars: litePhrases, kind: 'phrases', group: '口癖库' },
+        { name: `群记忆（群 ${String(gid ?? '')}）`, chars: liteGroupChars, kind: 'group', group: '群记忆' },
+      ];
+      const liteKnown = litePartsBase.reduce((n, x) => n + x.chars, 0);
+      if (liteTotal > liteKnown) {
+        litePartsBase.unshift({
+          name: '人设 + 群友表 + 状态块',
+          chars: liteTotal - liteKnown,
+          kind: 'persona',
+          group: '人设',
+        });
+      }
+
+      /* 上限**现读**（两家的 /v1/models），不写死 —— 见 readCtxLimits() 上面的注释 */
+      const lim = await readCtxLimits();
+
+      /* 峰值（含全部动态段）—— 取不到就是 0，界面退回静态估算 */
+      /* ⚠️⚠️ 2026-11-27 修：原来这里是 `config.llm?.model`，那是**当前激活**的家
+       *   （这里 = 官方 deepseek-flash）⇒ `caps` 的 key 写成了 deepseek-flash，
+       *   `litePeak` 于是拿到**全量请求的 12 万 token 峰值**，两柱的"最大占用"都变成
+       *   123,224 ⇒ 本地柱 127,224 / 65,536 = 194%，界面直接崩掉 ✗
+       *   ⇒ 用 `readCtxLimits()` 带回来的 `localModel`（本地那台的真名）✓ */
+      const localModel = String(lim.localModel ?? config.llm?.model ?? '');
+      const caps = {};
+      if (localModel) caps[localModel] = lim.localCtx;
+      if (lim.cloudModel) caps[lim.cloudModel] = lim.cloudCtx;
+      const peaks = readPromptPeak(caps);
+      const litePeak = peaks[localModel] ?? { peak: 0, at: '' };
+      const fullPeak = peaks[lim.cloudModel] ?? { peak: 0, at: '' };
+      /* ⚠️ 还要给**输出预留**：`n_ctx` 是「输入 + 生成」的总窗口，
+       *   真实最大占用 = 输入峰值 + maxTokens，不算这一块就会低报一层 ✗ */
+      const localMaxOut = Number(lim.localMaxOut ?? 0) || 1024;
+      const cloudProv = (config.llm?.providers ?? []).find((p) => p && p.lite !== true && String(p.baseURL ?? ''));
+      const cloudMaxOut = Number(cloudProv?.maxTokens ?? 0) || 0;
+
+      /* ⚠️⚠️ 分类必须**齐**（用户：「分类还少了好几项，比如工具定义，历史消息」）——
+       *   罐子里的层要覆盖"真实一轮的完整组成"：
+       *     静态（人设 / 群记忆 / 口癖）+ 工具定义 + 历史消息与动态段 + 输出预留
+       *   · 静态和工具：调 llama.cpp 的 `POST /tokenize` **精确数**（不是字数估）
+       *   · 历史那一块：用实测峰值**倒扣**（peak − 静态 − 工具），扣不出来才按配置上限估
+       *   ⇒ 所有层加起来 = 输入峰值 + 输出预留 = 最大占用，和液面高度对得上 ✓ */
+      const liteStaticTok = (await countTokens(liteText)) || estTok(liteTotal);
+      let toolsTok = 0;
+      try {
+        const fc = await import('./tools-fc.js');
+        const tl = fc.buildTools({}) ?? [];
+        toolsTok = (await countTokens(JSON.stringify(tl))) || Math.round(tl.length * 190);
+      } catch (e) {
+        log.debug('[容量面板] 数工具定义失败：' + e.message);
+      }
+      const histFallback = Math.round(Number(config.context?.maxChars ?? 10000) / 1.55);
+
+      /* 把静态那几块按字符比例摊到 token 上（各块都在同一份文本里，比例够用） */
+      const spread = (parts, totalTok) => {
+        const sumChars = parts.reduce((n, p) => n + (p.chars || 0), 0) || 1;
+        return parts.map((p) => ({ ...p, tok: Math.round(((p.chars || 0) / sumChars) * totalTok) }));
+      };
+
+      const liteParts = spread(litePartsBase, liteStaticTok);
+      const liteHist =
+        litePeak.peak > 0 ? Math.max(0, litePeak.peak - liteStaticTok - toolsTok) : histFallback;
+      if (toolsTok > 0) {
+        liteParts.push({ name: '工具定义', chars: 0, kind: 'tools', group: '工具定义', tok: toolsTok });
+      }
+      liteParts.push({
+        name: '历史消息 + 动态段', chars: 0, kind: 'history', group: '历史消息', tok: liteHist,
+      });
+      if (localMaxOut > 0) {
+        liteParts.push({ name: '输出预留', chars: 0, kind: 'output', group: '输出预留', tok: localMaxOut });
+      }
+
+      /* 全量（云端）同理，但云端分词器跟本地不同 ⇒ 静态只能估，工具沿用本地数出来的 */
+      const fullStaticTok = estTok(fullTotal);
+      const fullParts = spread(fullPartsBase, fullStaticTok);
+      const fullHist =
+        fullPeak.peak > 0 ? Math.max(0, fullPeak.peak - fullStaticTok - toolsTok) : histFallback;
+      if (toolsTok > 0) {
+        fullParts.push({ name: '工具定义', chars: 0, kind: 'tools', group: '工具定义', tok: toolsTok });
+      }
+      fullParts.push({
+        name: '历史消息 + 动态段', chars: 0, kind: 'history', group: '历史消息', tok: fullHist,
+      });
+      if (cloudMaxOut > 0) {
+        fullParts.push({ name: '输出预留', chars: 0, kind: 'output', group: '输出预留', tok: cloudMaxOut });
+      }
+
+      return send(res, 200, {
+        ok: true,
+        gid: String(gid ?? ''),
+        account: acct,
+        /* ⚠️ 2026-11-27 加：界面拿它写在面板上（「这组数字算的是：爱音（10000013）」）——
+         *   用户报过"爱音那页还是 saki 的数"，有这个就能一眼分清"拿错号"还是"页面没刷新" ✓ */
+        accountName: ACCOUNT.id ? accounts.displayName(ACCOUNT.id) : '',
+        /** 本地 llama-server 当前 `-c`（自动读 `meta.n_ctx`） */
+        ctxLimit: lim.localCtx,
+          /** true = 上限是从活的模型读到的；false = 模型没跑，按 CONFIG.ctx 算的 */
+          ctxLive: lim.localCtxLive,
+        /** 本地模型原生训练长度（`meta.n_ctx_train`，可能远大于 -c） */
+        ctxTrain: lim.localTrain,
+        /** 云端上下文（自动读 `context_window`）；0 = 那家没提供 */
+        fullCtxLimit: lim.cloudCtx,
+        fullCtxModel: lim.cloudModel,
+        fullCtxProvider: lim.cloudCtxProvider ?? lim.cloudProvider,
+        lite: {
+          total: liteTotal,
+          tokens: estTok(liteTotal),
+          peak: litePeak.peak,
+          peakAt: litePeak.at,
+          maxOut: localMaxOut,
+          parts: liteParts,
+        },
+        full: {
+          total: fullTotal,
+          tokens: estTok(fullTotal),
+          peak: fullPeak.peak,
+          peakAt: fullPeak.at,
+          maxOut: cloudMaxOut,
+          parts: fullParts,
+        },
+      });
+    } catch (e) {
+      return send(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  },
+
   'GET /api/memory/list': async (_req, res) => {
     try {
       const mod = await import('./memory-overview.js');
@@ -5144,6 +5591,211 @@ loadPage();
  */
 function displayId() {
   return ACCOUNT.id || String(config.botQQ ?? '').trim();
+}
+
+/* ⚠️⚠️ 2026-11-27 加：**上下文上限自动读**（用户：「云端的最大容量要能自动获取」）——
+ *   容量面板原来把 49,152 / 131,072 写死在代码里，实测云端 deepseek-flash 的
+ *   `context_window` 是 **1,048,576**（1M），不是 128k ⇒ 全量那个比例差了近一个数量级 ✗
+ *
+ * · **本地** llama-server：`/v1/models` → `data[0].meta.n_ctx`（当前 `-c` 开的值）
+ *   + `n_ctx_train`（模型原生训练长度，实测 262,144）
+ * · **云端**：`providers` 里第一个没勾极简提示词的那家 → `/v1/models` → 该模型的
+ *   `context_window`（官方有；中转站 / GLM 不返回这个字段 ⇒ 给 0，
+ *   界面显示"未提供"，**不许再瞎编一个数** ✗）
+ *
+ * ⚠️ 缓存 5 分钟：面板一次刷新要问两家，没必要每次都打网络
+ */
+let _capCtxCache = { at: 0, val: null };
+async function readCtxLimits() {
+  const now = Date.now();
+  /* ⚠️ 只缓存 5 秒（用户：「本地 ctx 刚才设大了，但是没有自动更新」）——
+   *   他改完 `-c` 重启 llama-server 之后，面板最多 5 秒就该跟上；
+   *   云端那家一次 160ms，跟着一起问也不贵 ✓ */
+  if (_capCtxCache.val && now - _capCtxCache.at < 5 * 1000) return _capCtxCache.val;
+
+  const ask = async (base, model, key) => {
+    const b = String(base ?? '').replace(/\/+$/, '');
+    if (!b) return null;
+    try {
+      const r = await fetch(b + '/models', {
+        headers: key ? { Authorization: 'Bearer ' + key } : {},
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!r.ok) return null;
+      const j = await r.json();
+      const list = Array.isArray(j?.data) ? j.data : Array.isArray(j) ? j : [];
+      const hit = (model && list.find((m) => m?.id === model)) || list[0];
+      return hit ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  // ── 各家 provider 先列出来（下面本地 / 云端都要用）──
+  const provs = config.llm?.providers ?? [];
+
+  /* ── 本地 ──
+   * ⚠️⚠️⚠️ 2026-11-27 修（用户截图：「为什么这里坏了」—— 本地柱按 1,048,576 算，只显示 12.1%）：
+   *   `config.llm` 是**当前激活**的那家（这里是官方 deepseek-flash），**不是本地那台**！
+   *   原来拿它的 `context_window` 当"本地上限" ⇒ 拿到 1,048,576（官方 1M）
+   *   ⇒ 五万 token 的本地提示词被算成 12.1%，分层高度全被压成 0，看上去"几乎没吃上下文"✗
+   *   ⇒ 本地那台在 `providers` 里（`lite: true` 那条），必须从那儿取 ✓
+   *   ⚠️ 拿不到才退回 `config.llm`（单 provider 的老配置就是那种情况）。 */
+  const localProv = provs.find((p) => p && p.lite === true && String(p.baseURL ?? '')) ?? null;
+  const lm = localProv
+    ? await ask(localProv.baseURL, localProv.model, localProv.apiKey)
+    : await ask(config.llm?.baseURL, config.llm?.model, config.llm?.apiKey);
+  const localCtx = Number(lm?.meta?.n_ctx) || Number(lm?.context_window) || 0;
+  const localTrain = Number(lm?.meta?.n_ctx_train) || 0;
+  /* ⚠️⚠️ 2026-11-28 修（用户：「为什么容量面板的数据又不对了」）——
+   *   **本地模型没在跑**时 `localCtx` 是 0，这里原来硬编码兜底 **49,152**，
+   *   而实际启动参数是 `-c 53248` ⇒ 液面被放大：`(47861+1024)/49152 = 99.5%`，
+   *   真值 `(47861+1024)/53248 = 91.8%` ✗（2026-11-28 23:28 现场：模型挂了，面板显示 99%）
+   *   ⇒ 兜底改成**读 `tools/local-model.mjs` 的 `CONFIG.ctx`**（那个值就是启动时传的 `-c`），
+   *     这样模型挂了面板也显示**配置上的真上限**，不会凭空造一个数字 ✓
+   *   ⚠️ 顺带带一个 `localCtxLive`：false = 这个上限是**按配置算的**（模型没跑），
+   *      界面可以据此标一句，别让人以为模型活着 ✓ */
+  let cfgCtx = 0;
+  if (!localCtx) {
+    try {
+      const lmod = await import('../tools/local-model.mjs');
+      cfgCtx = Number(lmod.CONFIG?.ctx) || 0;
+    } catch {
+      /* 拿不到就还是 0，下面再退 */
+    }
+  }
+
+  // ── 云端（第一个非极简的 provider）──
+  const cloud = provs.find((p) => p && p.lite !== true && String(p.baseURL ?? '')) ?? null;
+  let cloudCtx = 0;
+  let cloudModel = '';
+  if (cloud) {
+    cloudModel = String(cloud.model ?? '');
+    const cm = await ask(cloud.baseURL, cloud.model, cloud.apiKey);
+    cloudCtx =
+      Number(cm?.context_window) ||
+      Number(cm?.max_context_length) ||
+      Number(cm?.context_length) ||
+      Number(cm?.meta?.n_ctx) ||
+      0;
+  }
+
+  const val = {
+    /* 本地当前真能用的（模型没跑 ⇒ 退回 `CONFIG.ctx` = 启动时的 `-c`） */
+    localCtx: localCtx || cfgCtx || 49152,
+    /** true = 这个上限是**从活着的模型读到**的；false = 按配置算的（模型没跑） */
+    localCtxLive: localCtx > 0,
+    localTrain,
+    /* ⚠️ 本地那台的**模型名**（不是 `config.llm.model` —— 那是当前激活的家，
+     *   常常就是官方 deepseek-flash）。峰值是按模型名去 `spend-detail` 里挑的，
+     *   名字错一位就会把**全量请求的 12 万 token 峰值**算到本地柱头上 ✗ */
+    localModel: String(localProv?.model ?? config.llm?.model ?? ''),
+    /** 本地那台的输出预留（`maxTokens`），面板要拿它算"最大占用" */
+    localMaxOut: Number(localProv?.maxTokens ?? config.llm?.maxTokens ?? 0) || 1024,
+    /* 0 = 这家没给出上下文长度（界面显示"未提供"，不猜） */
+    cloudCtx,
+    cloudModel,
+    cloudProvider: String(cloud?.name ?? ''),
+  };
+  _capCtxCache = { at: now, val };
+  return val;
+}
+
+  /* ⚠️ 精确分词：llama.cpp 的 `POST /tokenize`（只分词、不推理，很快）——
+   *   面板要"分类齐全"就不能再拿字数 ÷ 1.55 估：**工具定义那种英文 JSON** 字/token
+   *   比中文差一倍多（实测 26 个工具约 4.5~5k token，按字数估会少一半）✗
+   * ⚠️ 端点不在 `/v1` 下面，是根路径 `/tokenize`。 */
+async function countTokens(text) {
+  const s = String(text ?? '');
+  if (!s) return 0;
+  try {
+    const base = String(config.llm?.baseURL ?? '')
+      .replace(/\/v1\/?$/, '')
+      .replace(/\/+$/, '');
+    if (!base) return 0;
+    const r = await fetch(base + '/tokenize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: s }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) return 0;
+    const j = await r.json();
+    return Array.isArray(j?.tokens) ? j.tokens.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/* ⚠️⚠️ 2026-11-27 加：**峰值输入 token**（用户：「显示的要是最大占用量，加上所有动态的」）——
+ *   静态提示词只有 51,649 字（≈33k token），可真实一轮还要再拼：
+ *   群聊记录 / 此刻状态 / 时间 / 戳一戳 / 识图 / 合并转发 / 记忆 / 接话口癖…
+ *   —— 整包实测本地到过 **39,507**、云端到过 **123,224**（≈静态的 1.6 倍）✗
+ *   ⇒ 取 `state/spend-detail.ndjson` 里 `tag=bot` 的 **最大 pt**（那就是真实发出去的全部内容），
+ *     面板按它算占比，才是"最大占用量"。
+ *
+ * · 只认**当前模型名**的记录 —— 旧模型 / 旧窗口的历史混进来会让"最大"失真
+ * · 上限判断留给调用方（超过当前 `-c` 的记录说明那是别的窗口，得跳过）
+ */
+let _peakCache = { at: 0, key: '', val: {} };
+function readPromptPeak(caps, windowMs = 3 * 86400000) {
+  /* `caps` = { 模型名: 该套上限 }。上限在这里就用来**过滤**：
+   * ⚠️ 本地实测 11-19 有一条 49,633、11-20 有一条 52,928，而现在的 `-c` 只有 49,152 ——
+   *   那是**别的窗口**下的历史，留它会把真实峰值顶掉 ✗
+   *
+   * ⚠️⚠️ 还要按**时间窗**（默认近 3 天）：11-20 之前 `-c` 比现在大，那些天的高位记录
+   *   不代表"现在这套配置下的最大占用"。窗口内没记录才退回全历史（仍按上限过滤）。 */
+  const modelList = Object.keys(caps ?? {});
+  const now = Date.now();
+  const key = modelList.map((m) => m + ':' + caps[m]).join('|') + '@' + windowMs;
+  if (_peakCache.at && now - _peakCache.at < 60 * 1000 && _peakCache.key === key) return _peakCache.val;
+  const inWin = {};
+  const any = {};
+  try {
+    /* ⚠️⚠️⚠️ 2026-11-27 修（用户截图：爱音那页标着「算的是爱音」，可最大占用还是 45,815 = 主号的）——
+     *   这里原来写死 `join(ROOT, 'state', 'spend-detail.ndjson')` —— **主号那份**！
+     *   而 `spend.js` 写账本用的是 `stateDir()`（副号落在 `state/accounts/<QQ>/`）⇒
+     *   三个号的界面**读的是同一个文件的峰值** ⇒ 面板上的"最大占用"永远一样 ✗
+     *   ⇒ 改用 `stateDir()`，各读各的 ✓（主号时它返回 `state/`，路径不变） */
+    const p = join(stateDir(), 'spend-detail.ndjson');
+    const size = statSync(p).size;
+    /* 只读最后 4MB：这个账本会一直滚，别每次刷新都把整份读进内存 */
+    const want = Math.min(size, 4 * 1024 * 1024);
+    const buf = Buffer.alloc(want);
+    const fd = openSync(p, 'r');
+    readSync(fd, buf, 0, want, size - want);
+    closeSync(fd);
+    for (const ln of buf.toString('utf8').split('\n')) {
+      if (!ln || ln[0] !== '{') continue;
+      let o;
+      try {
+        o = JSON.parse(ln);
+      } catch {
+        continue;
+      }
+      if (o.tag !== 'bot' || !o.model || !modelList.includes(o.model)) continue;
+      const cap = Number(caps[o.model] || 0);
+      /* 严格按上限丢：`n_ctx` 是**总窗口**，pt 不可能真超过它 */
+      if (cap > 0 && Number(o.pt) > cap) continue;
+      const pt = Number(o.pt);
+      const t = String(o.t ?? '');
+      if (pt > (any[o.model]?.peak ?? 0)) any[o.model] = { peak: pt, at: t };
+      const ts = new Date(t).getTime();
+      if (!isNaN(ts) && now - ts <= windowMs && pt > (inWin[o.model]?.peak ?? 0)) {
+        inWin[o.model] = { peak: pt, at: t };
+      }
+    }
+  } catch (e) {
+    log.debug('[容量面板] 读峰值失败：' + e.message);
+  }
+  /* 窗口内有就用窗口内的，没有才退回历史最大 */
+  const out = {};
+  for (const m of modelList) {
+    if (inWin[m]?.peak) out[m] = inWin[m];
+    else if (any[m]?.peak) out[m] = any[m];
+  }
+  _peakCache = { at: now, key, val: out };
+  return out;
 }
 
 /**

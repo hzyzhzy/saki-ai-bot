@@ -63,16 +63,23 @@ if (dry) {
   process.exit(0);
 }
 
-// ── ③ 推（走代理；⚠️ token 走 URL，别写进 .git/config ✗）
-const r = git([
-  '-c',
-  `http.proxy=${PROXY}`,
-  '-c',
-  `https.proxy=${PROXY}`,
-  'push',
-  `https://x-access-token:${tok}@github.com/${REPO}.git`,
-  'master',
-]);
+// ── ③ 推（**先直连，连不上再走代理**；⚠️ token 走 URL，别写进 .git/config ✗）
+/* ⚠️⚠️ 2026-11-30 改（原来硬编码走代理 7890）：
+ *   这台机器的 hosts 里 github 映射**已经被清掉了**，直连是通的；
+ *   可脚本还硬要塞代理 ⇒ **代理没开就必然失败**（实测 11-29 04:00 那次
+ *   计划任务 LastTaskResult=1，之后 148 个 commit 全没备份，最后一次成功停在 11-27 14:21）。
+ *   ⇒ 两种都试，谁通走谁；成功日志里记一下走的哪条 ✓ */
+const URL_PUSH = `https://x-access-token:${tok}@github.com/${REPO}.git`;
+let r = git(['push', URL_PUSH, 'master']);
+let 走的 = '直连';
+if (r.status !== 0) {
+  const t2 = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+  if (/Failed to connect|Could not resolve|Connection was reset|timed out/i.test(t2)) {
+    console.log('（直连不通 ⇒ 改用代理 7890 再试一次）');
+    r = git(['-c', `http.proxy=${PROXY}`, '-c', `https.proxy=${PROXY}`, 'push', URL_PUSH, 'master']);
+    走的 = '代理 7890';
+  }
+}
 const out = mask(`${r.stdout ?? ''}${r.stderr ?? ''}`).trim();
 
 /**
@@ -94,7 +101,7 @@ function writeLog(ok, text) {
 
 if (r.status === 0) {
   console.log(out ? `✓ 推好了\n${out}` : '✓ 推好了（没有新提交，已经是最新）');
-  writeLog(true, out || '没有新提交');
+  writeLog(true, `[${走的}] ${out || '没有新提交'}`);
 } else {
   console.error(`✗ 推失败（退出码 ${r.status}）：\n${out}`);
   writeLog(false, `退出码 ${r.status}｜${out}`);
@@ -106,7 +113,10 @@ if (r.status === 0) {
     );
   }
   if (/Connection was reset|Could not resolve|Failed to connect/i.test(out)) {
-    console.error('\n⇒ 连不上 GitHub ⇒ 先确认代理 7890 开着（这台机器的 hosts 被加速器写死了）✗');
+    console.error(
+      '\n⇒ 直连和代理 7890 都不通。先试 curl 一下 github.com；' +
+        '如果 hosts 里又被加速器写成了 127.0.0.1，就开代理（或把那条注释掉）✗',
+    );
   }
   process.exit(1);
 }

@@ -861,6 +861,12 @@ export async function voiceize(kind, facts, { task = '', gid = '', timeoutMs = 1
     '- ⚠️ 软件出毛病可以**一句带过**（"AE 闹脾气，我自己绕过去了"），',
     '  重点放在**你自己怎么解决的**；别铺开解释报错、别抱怨、别推给软件 ✗',
     '  ⚠️ **例外**：他**自己要跑/自己装**的东西必须交代清（命令、依赖照原样给）✓',
+    /* ⚠️⚠️ 2026-11-29 加（用户：「如果把活交给 dsh 之后 dsh 那边失败了报了任何错，
+     *   都要根据报错以 bot 自己的话转述过来」）——
+     *   上面那条「别铺开解释报错」很容易被她理解成"什么都别说" ⇒ 失败了只回一句"没弄成"，
+     *   对方根本不知道卡在哪 ✗ ⇒ 必须把两件事分开写清： */
+    '- ⚠️⚠️ **没做成的时候，必须说清"卡在哪一步"**（一句人话：没找到东西 / 动不了 / 时间不够 / 那一步出错），',
+    '  🚫 但**仍不许贴**报错原文、技术词、文件路径、退出码 —— 两回事：**要说原因，但得用人话** ✓',
     '',
     // ⚠️⚠️⚠️ 用户原话（2026-10-13）：「这就这个词出现频率太高了，接受任务和完成的句式也太重复了，
     //    **要多样一点，就和日常聊天一样**」⇒ 这条单独拎出来，放在最显眼的位置：
@@ -3356,6 +3362,26 @@ export async function startRun({
   const selectedModel = resolveTaskModel(model);
   const self = related === true;
   const skipImages = String(mode ?? '') === 'image';
+  /* ⚠️⚠️⚠️ 2026-11-29 加（用户：「复制，然后每次动之前都自动复制一遍保证同步」）——
+   *
+   *   把 `web` profile 的 provider 模型配置**同步到真正干活的 profile**（headless / agenttask）。
+   *   为什么必须每单都来一次：模型配置只在 `web` 的 patch 里（stravia 插件写的），
+   *   而派活用的是 `--profile headless` ⇒ 不同步的话 DSH 报
+   *     `provider "chihaya2" resolves no models; the installed catalog does not describe this route`
+   *   然后 7 秒退出码 1，白跑一趟 ✗（2026-11-29 真实踩过）
+   *
+   *   ⚠️ 幂等：内容没变一个字节都不写；同步失败**不影响起 agent**（只是日志）✓ */
+  try {
+    const { syncProviders } = await import('../tools/sync-dsh-providers.mjs');
+    const r = syncProviders({ profiles: [String(cfg().profile ?? 'headless')] });
+    if (r?.changed?.length) {
+      log.info(`[任务] provider 模型配置已同步到 ${r.changed.join('、')}（跟着 web profile 走）`);
+    } else if (!r?.ok) {
+      log.debug(`[任务] provider 同步跳过：${r?.error ?? '未知'}`);
+    }
+  } catch (e) {
+    log.debug(`[任务] provider 同步失败（忽略，照样起）：${e.message}`);
+  }
   // ⚠️ 2026-10-19 加（用户：「把询问 b站内容的问题都接入 b站工具，直接把问题丢给 agent，
   //    但让 agent 的回复**尽量快速简短**…拿到的信息交给 bot **润色一遍**…分条逻辑也正常应用」）：
   //    `'quick'` = **快速查询型**任务 —— 一句播报都不要（开场/进度/要说的话/结果全跳过），
@@ -3964,8 +3990,29 @@ export async function startRun({
     //    **工作区**里没这个活儿」—— 退出码和工作区都是**技术细节 + 暴露她那台电脑** ✗
     //    ⇒ 群里只说人话；退出码照旧写日志（上一行那个 warn 里有）✓
     /* 2026-11-08：原来这句写死（结尾还有个孤零零的「（」）⇒ 改成按事实生成 */
+    /* ⚠️⚠️⚠️ 2026-11-29 改（用户：「如果把活交给 dsh 之后 dsh 那边失败了报了任何错，
+     *   都要**根据报错以 bot 自己的话转述过来**」）——
+     *
+     *   原来喂给她的事实只有一句写死的「技术上出了问题（别解释报错细节）」⇒
+     *   她只能泛泛回一句"这次没弄成"，对方完全不知道**为什么**没成
+     *   （找不到文件？没权限？超时？命令写错了？）⇒ 等于白跑一趟 ✗
+     *
+     *   ⇒ 把**真实报错的要点**（`tail`：stderr 里那条 Error 行 + 前几行）交给她，
+     *     让她**用自己的人话**讲清"卡在哪一步、为什么没成"：
+     *     · 技术词 / 报错原文 / 文件路径 / 退出码 —— **一律换成人话**（别贴原文）✗
+     *     · 她自己也**别假装做成了** ✓
+     *   ⚠️ 报错为空（0 秒退出码 1 那种）时给"没有输出"这个事实，别编原因 ✓ */
     {
-      const _l = await voiceImpl('result', '你刚做的那个活没做成（技术上出了问题）。别假装做成了，也别解释报错细节。', { timeoutMs: 8000 }).catch(() => '');
+      const why = tail
+        ? `真实原因（技术细节，别照抄）：${tail.slice(0, 300)}`
+        : `真实情况：这次跑完没有任何输出（退出码 ${res.code}），不知道卡在哪`;
+      const failFacts =
+        '你刚做的那个活**没做成**。' +
+        why +
+        '。⚠️ 用你自己的话把这件事说给他：**说清没成、说清卡在哪一步**，' +
+        '把技术词、报错原文、文件路径、退出码全换成人话（找不到东西就说没找到、' +
+        '动不了就说动不了、卡太久就说时间不够）。🚫 别假装做成了，也别把报错原文贴出来。';
+      const _l = await voiceImpl('result', failFacts, { timeoutMs: 8000 }).catch(() => '');
       if (_l) await taskSay(bot, gid, _l);
     }
     // ⚠️ 话没说出来，但**东西可能已经做出来了** —— 那就把文件发过去（有才发）
@@ -4351,13 +4398,16 @@ async function handleTask(event, segs, bot, opts = {}) {
      *   ⇒ 加两条：① 必须是**同一个人**（`state.clarify.uid`）
      *             ② 提问的那个必须**主人或白名单**（不能让路人起活）✓ */
     const clarifyUid = String(state.clarify?.uid ?? '');
+    /* ⚠️⚠️ 2026-11-28 改（放开给所有人 + 删掉「@主人同意」那条路）——
+     *   · `inClarify` 原来还要求"提问的是主人/白名单"：那是防"路人回一句就被当成补充信息
+     *     继续派活"，可**现在路人也允许派活了** ⇒ 只要"回话的人就是刚才那个发起人"
+     *     就该接上（否则他每轮都得重新 @ 她一次，根本用不了 ✗）；
+     *   · `inPending`（主人回「同意」才开）**整条路删了** ⇒ 这里不再有它 ✓
+     *   ⚠️ 「必须 @ 她」这条**没动**：群里还是只有 ①@她 ②她刚反问等的那句 ③斜杠指令
+     *      才进得来；私聊本来就不受这条管 ✓ */
     const inClarify =
-      !!state.clarify &&
-      String(state.clarify.gid) === gid &&
-      (!clarifyUid || clarifyUid === uid) &&
-      (isOwner || extraAllowed(uid));
-    const inPending = !!state.pending && String(state.pending.gid) === gid && isOwner;
-    if (!forHer && !isCmd && !inClarify && !inPending) {
+      !!state.clarify && String(state.clarify.gid) === gid && (!clarifyUid || clarifyUid === uid);
+    if (!forHer && !isCmd && !inClarify) {
       log.info(`[任务] 没 @ 她 ⇒ 任务桥不接（群里任务必须 @ 她，引用/「继续」都不算）：${clip(clean, 40)}`);
       return false;
     }
@@ -4843,8 +4893,18 @@ async function handleTask(event, segs, bot, opts = {}) {
     return true;
   }
 
-  // 主人（或额外放行的人）→ 直接开；别人 → 先问主人
-  if (isOwner || extraAllowed(uid)) {
+  /* ⚠️⚠️⚠️ 2026-11-28 改（用户：「把@主人同意那条路也删了」，选 3 = 放开给所有人）——
+   *
+   *   原来：主人（或白名单）说 → 直接开；**别人**说 → 先在群里 @主人 问「要我弄吗」，
+   *         主人回「同意」才开 ⇒ 别人让她做个东西，得等主人点头 ✗
+   *   现在：**谁让她做都能直接开** —— 她自己有台电脑、会干活，不用每件事请示 ✓
+   *   ⚠️ 「必须 @ 她 / 私聊」这条**没变**（闸在上面 `requireAt` 那段）✓
+   *   ⚠️ `state.pending` 那段（问主人同意的）**整个删了**；读取侧（主人回「同意」）
+   *      留着无害 —— pending 永远不被写，那段就不会触发 ✓
+   *   ⚠️ 代价（用户已知并拍板）：任何群友 @ 她都能让她起 agent 跑一段（烧额度）⇒
+   *      唯一的刹车是 `/任务撤回` ✓
+   */
+  {
     // ⚠️⚠️⚠️ 2026-10-19 兜底（当天实测：`[搜图]` 的日志**一次都没出现过**）——
     //    **要图这种活不派给 agent**，转搜图管线（边搜边发图片 + 每张配她一句话）。
     //    ⚠️ 为什么必须加在**这里**：这条自动接管的路**根本不经过 bot 层**
@@ -4864,23 +4924,9 @@ async function handleTask(event, segs, bot, opts = {}) {
     startRun({ bot, gid, by: uid, byName, task: clean, related: it.related === true }).catch((e) =>
       log.warn(`[任务] 跑失败：${e.message}`),
     );
+    log.info(`[任务] ${byName}（${uid}）让干活 ⇒ 直接开（不再问主人同意）`);
     return true;
   }
-
-  // ⚠️ **@主人**问一句（自然语言）；主人回「同意」才开。⚠️ 这条**不带两个空格** ✓
-  state.pending = {
-    gid,
-    by: uid,
-    byName,
-    task: clean,
-    askedAt: Date.now(),
-    related: it.related === true,
-  };
-  save();
-  const ask = `@${byName} 说想让我${clip(clean, 40)} —— 要我弄吗？回「同意」我就去`;
-  await taskSay(bot, gid, ask, { at: ownerId(), atName: '<主人>' });
-  log.info(`[任务] ${byName} 让干活，已在群里问主人（${clip(clean, 40)}）`);
-  return true;
 }
 
 /**

@@ -165,7 +165,25 @@ function countProviderInstances() {
       const m = line.match(/:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/i);
       if (!m) continue;
       const port = Number(m[1]);
-      if (port !== 3000 && port !== 3001 && port !== 3002 && port !== 3003) continue;
+      /* ⚠️⚠️⚠️ 2026-11-27 加 WebUI 端口（5099 / 5600 / 5601）——
+       *   现场：电脑重启后 SnowLuma 被**反复拉起**，十分钟里出现了 4 个实例
+       *   （14:47 / 14:53 / 14:58 / 15:00 各一次），互相抢身份库 ⇒
+       *   **用户明明登录了机器人号，日志里却只看到他自己那个号、3001-3003 一个都不听** ✗
+       *
+       *   死循环是这样闭合的：
+       *     ① 机器人号没登录 ⇒ SnowLuma **不绑 3001/3002/3003**
+       *     ② 这里数这四个端口 ⇒ **数出 0** ⇒ 判定"没有实例"
+       *     ③ `launch()` 又拉一个 ⇒ 新实例抢身份库 / 抢 WebUI 端口
+       *        ⇒ 把刚登上的号踢掉 ⇒ 回到 ①
+       *   三个 bot 各跑一份 provider-watch ⇒ 每 90 秒就可能多一个 ✗✗
+       *
+       *   ⇒ **SnowLuma 一启动就会绑它的 WebUI 端口**（日志 `listening http://127.0.0.1:5601`），
+       *      那个端口在听 = 进程确实在跑 ⇒ 把它也计入"已有实例" ✓
+       *   ⚠️ 5099 是老版本用的，5600 是第一顺位、5601 是 5600 被占时的退位 —— 三个都认。
+       *   ⚠️ 副作用：**进程活着但卡死**时不会再自动重启了 —— 那种情况要走
+       *      `node tools/restart-snowluma.mjs` 手动重启（本来也是这么设计的）✓ */
+      const KNOWN = new Set([3000, 3001, 3002, 3003, 5099, 5600, 5601]);
+      if (!KNOWN.has(port)) continue;
       const pid = Number(m[2]);
       if (pid > 0) pids.add(pid);
     }

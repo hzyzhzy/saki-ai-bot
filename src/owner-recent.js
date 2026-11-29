@@ -37,6 +37,8 @@ import { join } from 'node:path';
 import { config, ROOT, KNOWLEDGE_DIR, stateDir } from './config.js';
 import { log } from './log.js';
 import { reloadKnowledge } from './knowledge.js';
+// ⚠️ 2026-11-28：这两条链（总结往事 / 重算印象）也只在 `observe.window` 那几个时段跑
+import { quietBlockReason } from './quiet-window.js';
 
 // ⚠️ 给套件留出口（和 QQBOT_PRIVATE_WORK_FILE 一个套路）——
 //    不然套件会去动**真实的** `knowledge/owner.md`（那是用户自己的资料 ✗✗）
@@ -49,7 +51,7 @@ const STATE_FILE = process.env.QQBOT_OWNER_RECENT_FILE
 
 const BEGIN = '<!-- OWNER-RECENT:BEGIN';
 const END = '<!-- OWNER-RECENT:END -->';
-const HEAD = '## 三、他最近的近况（短时记忆 · 只保留 48 小时）';
+const HEAD = '## 三、你和主人之间的大事（永久保存 · 一条都不删）';
 
 /** 保留多久（用户指定 48 小时） */
 const KEEP_MS = 48 * 60 * 60 * 1000;
@@ -66,20 +68,32 @@ const KEEP_MS = 48 * 60 * 60 * 1000;
 const MIN_ITEMS = 12;
 /** 或者隔这么久也总结一次（免得一直等不到那么多条） */
 const MIN_INTERVAL_MS = 30 * 60 * 1000;
-/** 最多留几条（防止刷屏） */
+/** 最多留几条 —— ⚠️ 2026-11-27 **不再用**（改成永不删除了，见 `list()` 的注释）；
+ *  留着只是给"去重时比对了最近几条"当参照 ✓ */
 const MAX = 12;
 /**
- * 一条短句最多多长
- * ⚠️ 2026-10-19：**60 → 80**。提示词现在要 30~50 字（原来只要 ≤20 字，
- * 写出来全是残句），上限得跟上，别到最后一步才被截断 ✗
+ * 每轮拼进提示词的**字数窗口**（2026-11-27 加）。
+ *
+ * 用户要的是"永不删，但拼进去的要有上限" ⇒ 文件越攒越长，注入的那段保持不变。
+ * 3,000 字 ≈ 1,950 token（按中文 0.65 算），相当于现在 12 条短文的两倍多，
+ * 够她"记得最近这些日子"，更早的靠工具 `查往事` 现翻 ✓
+ * ⚠️ 想调大之前先看 loki 的 ctx 余量（本地 65,536，这段在 kTail 每轮都注入）
  */
-const MAX_LEN = 80;
+const INJECT_CHARS = 3000;
+/**
+ * 一条短句最多多长
+ * ⚠️ 2026-11-27：**80 → 140**。口径改成"bot 和主人之间的大事"之后，一条要写清
+ * "他在做什么 / 发生了什么 / 为什么重要 / 以后怎么用"，80 字塞不下 ✗
+ */
+const MAX_LEN = 140;
 
 const W = () => (config.ownerRecent && typeof config.ownerRecent === 'object' ? config.ownerRecent : {});
 
 /** 攒着还没总结的原始话（落盘 —— 重启很频繁，只放内存几乎攒不够） */
 let buf = [];
 let lastSummaryAt = 0;
+/** 上次重算「印象」是什么时候（一天最多一次，见 `shouldRefreshImpression`） */
+let lastImpressionAt = 0;
 
 function load() {
   try {
@@ -87,6 +101,7 @@ function load() {
     const j = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
     buf = Array.isArray(j?.buf) ? j.buf.filter((x) => x && x.text) : [];
     lastSummaryAt = Number(j?.lastSummaryAt) || 0;
+    lastImpressionAt = Number(j?.lastImpressionAt) || 0;
   } catch (e) {
     log.debug(`[近况] 读取攒着的消息失败（当空的）：${e.message}`);
     buf = [];
@@ -96,7 +111,7 @@ function save() {
   try {
     mkdirSync(stateDir(), { recursive: true });
     const tmp = `${STATE_FILE}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ buf, lastSummaryAt }), 'utf8');
+    writeFileSync(tmp, JSON.stringify({ buf, lastSummaryAt, lastImpressionAt }), 'utf8');
     renameSync(tmp, STATE_FILE);
   } catch (e) {
     log.debug(`[近况] 写盘失败：${e.message}`);
@@ -182,22 +197,112 @@ const fmt = (t) => {
 };
 const hhmm = (t) => fmt(t).slice(-5);
 
-/** 只保留 48 小时内的（顺手删过期的 —— 用户要求 ✓） */
-export function list({ withinMs = KEEP_MS, persistClean = true } = {}) {
+/** 一条怎么渲染成一行（写文件和拼提示词用同一个格式） */
+function renderLine(x) {
+  return (
+    `- ${fmt(x.at)} ｜ ${x.text}` +
+    (x.raised ? ` ｜ 提过 ${x.raised} 次${x.raisedAt ? ` @ ${x.raisedAt}` : ''}` : '')
+  );
+}
+
+/**
+ * 读出条目。
+ *
+ * ⚠️⚠️⚠️ 2026-11-27 改（用户：「**改成 bot 和主人之间的大事，然后改成永不压缩或删除，
+ *   但是设定一个要拼进模型的窗口，到多少字截断。然后加一个工具，当需要用到之前的记忆时，
+ *   用工具去检索然后回拼，这样不就有无限记忆了**」）——
+ *
+ *   原来是"短时记忆"：**只留 48 小时、最多 12 条**，`list()` 读的时候顺手把过期的**删掉** ✗
+ *   ⇒ 他半年前说过的事一律消失，`owner.md` 里那节永远是"这 48 小时"。
+ *
+ *   现在：**这份文件就是她和主人之间的全部大事，一条都不删**。
+ *   拼进提示词的时候只取**最近的一段**（`listWindow`，按字数截），
+ *   更早的靠工具现查（`search`，见 `查往事`）⇒ 记忆可以无限长，而每轮的提示词不涨 ✓
+ *
+ * @param {{withinMs?:number, persistClean?:boolean}} opts
+ *   `withinMs > 0` 时仍然按时间过滤（老调用点 / 套件在用）；**默认 0 = 全都要**
+ */
+export function list({ withinMs = 0, persistClean = false } = {}) {
   const md = readOwner();
   if (!md) return [];
   const { head, items, tail } = parseBlock(md);
-  const now = Date.now();
-  const keep = items.filter((x) => now - x.at <= withinMs).slice(-MAX);
-  if (persistClean && keep.length !== items.length) {
-    try {
-      writeBlockOnly({ head, items: keep, tail });
-      log.info(`[近况] 清掉了 ${items.length - keep.length} 条超过 48 小时的短时记忆 ✓`);
-    } catch (e) {
-      log.debug(`[近况] 清理写回失败：${e.message}`);
+  if (Number(withinMs) > 0) {
+    const now = Date.now();
+    const keep = items.filter((x) => now - x.at <= Number(withinMs));
+    // ⚠️ 只有显式要 `persistClean` 时才写回删除（默认**不再自动清**）
+    if (persistClean && keep.length !== items.length) {
+      try {
+        writeBlockOnly({ head, items: keep, tail });
+        log.info(`[往事] 按调用方要求清掉了 ${items.length - keep.length} 条 ✓`);
+      } catch (e) {
+        log.debug(`[往事] 清理写回失败：${e.message}`);
+      }
     }
+    return keep;
   }
-  return keep;
+  return items;
+}
+
+/**
+ * 拼进模型的那些条：**从最新往回累加，到 `maxChars` 就停**。
+ *
+ * ⚠️ 截的是**行**，不是把一句话砍一半（砍半的句子她反而会理解错）✓
+ * @returns {{lines:string[], chars:number, total:number, hidden:number}}
+ *   `hidden` = 没拼进去的条数（界面 / 工具可以用来提示"还有更早的"）
+ */
+export function listWindow(maxChars = INJECT_CHARS) {
+  const all = list();
+  const lines = [];
+  let chars = 0;
+  for (let i = all.length - 1; i >= 0; i--) {
+    const line = renderLine(all[i]);
+    // 至少留一条（哪怕它本身就超窗口），否则"最近的事"会被完全挡掉
+    if (lines.length && chars + line.length > maxChars) break;
+    lines.unshift(line);
+    chars += line.length + 1;
+  }
+  return { lines, chars, total: all.length, hidden: all.length - lines.length };
+}
+
+/**
+ * 按关键词翻**全部历史**（工具 `查往事` 用）。
+ *
+ * ⚠️ 关键词按空格拆成多个，**任一命中**就算（他问「国考」和「公务员考试」用不同的词都能找到）
+ * ⚠️ 一条都不传 ⇒ 返回**最近**那些（"我最近都跟你说过什么"这种问法）
+ * ⚠️ 这里**只读、不写盘** —— 工具只负责把材料翻出来，改/删是另一件事 ✓
+ */
+export function search(keyword, { limit = 12, maxChars = 1500 } = {}) {
+  const all = list();
+  const kws = String(keyword ?? '')
+    .trim()
+    .split(/[\s,，、]+/)
+    .map((x) => x.trim())
+    .filter((x) => x.length >= 1);
+  let hit = all;
+  if (kws.length) {
+    hit = all.filter((x) => {
+      const t = String(x.text ?? '');
+      return kws.some((k) => t.includes(k)) || kws.some((k) => fmt(x.at).includes(k));
+    });
+  }
+  const picked = hit.slice(-Math.max(1, limit));
+  // 再按字数削（从**新的**往里留，旧的先舍）
+  const out = [];
+  let chars = 0;
+  for (let i = picked.length - 1; i >= 0; i--) {
+    const line = renderLine(picked[i]);
+    if (out.length && chars + line.length > maxChars) break;
+    out.unshift(line);
+    chars += line.length + 1;
+  }
+  return {
+    lines: out,
+    chars,
+    matched: hit.length,
+    total: all.length,
+    /** 命中了但没装下（可以让她换更具体的词再查一次） */
+    dropped: hit.length - out.length,
+  };
 }
 
 /**
@@ -244,7 +349,7 @@ function writeBlockOnly({ head, items, tail }) {
     )
     .join('\n');
   const block =
-    `${BEGIN}（这一段是机器人自己维护的，别手改；超过 48 小时的会自动消失）-->\n` +
+    `${BEGIN}（这一段是机器人自己维护的，别手改；**永不删除**，只增不改）-->\n` +
     (body ? `${body}\n` : '') +
     `${END}`;
   const next = `${head}${block}${tail}`;
@@ -270,9 +375,9 @@ export function ensureBlock() {
   const sep = md.endsWith('\n') ? '' : '\n';
   writeFileSync(
     OWNER_FILE,
-    `${md}${sep}\n${HEAD}\n\n> ⚠️ 这一段是**机器人自己维护**的短时记忆（只留 **48 小时**内的）：\n` +
-      `> 她可以**偶尔**提一句他最近在忙什么（例：「你不是今早要去年检吗」），\n` +
-      `> ⚠️ **同一件事别反复提** —— 提过几次这里都会记着 ✗\n\n${BEGIN}（下面由机器人自己写）-->\n${END}\n`,
+    `${md}${sep}\n${HEAD}\n\n> ⚠️ 这一段是**机器人自己维护**的：**她和主人之间发生过的大事，永不删除**。\n` +
+      `> 每轮只把**最近 3,000 字**拼进提示词；更早的条目不进提示词，但要翻的时候用工具「翻记忆」现查 ✓\n` +
+      `> ⚠️ **同一件事别反复提** —— 提过几次这里都记着 ✗\n\n${BEGIN}（下面由机器人自己写）-->\n${END}\n`,
     'utf8',
   );
   log.info('[近况] 在 owner.md 末尾建好了短时记忆区块 ✓');
@@ -285,6 +390,18 @@ export function ensureBlock() {
  */
 export async function maybeSummarize({ force = false, ask = null } = {}) {
   if (!force && !shouldSummarize()) return 0;
+  /* ⚠️⚠️⚠️ 2026-11-28 定案：**大事总结留在窗口里（6 小时一次），跨场景的即时性另做一层**——
+   *
+   *   用户：「这个大事还是6小时攒，毕竟大事才能攒，要同步的话可以只同步固定字数的消息，
+   *   在私聊就把在群里的我和她回复我的消息拼进最近聊天历史，在群聊则相反，
+   *   但是要标注这是群聊或者私聊，要不然容易和当前聊天的历史弄混」。
+   *
+   *   ⇒ 这里恢复「只在 `observe.window` 那四段里跑」（一天 4 次 ≈ 最长 6 小时）：
+   *     大事本来就该慢慢攒，攒够 12 条或隔 30 分钟也照样在这个窗口里落地 ✓
+   *   ⇒ **「他现在在私聊、但不知道群里刚聊了啥」这件事不靠这里解决** ——
+   *     那条走 `recent.crossSceneText()`：固定字数、每轮实时拼、带来源标注 ✓
+   *     （`force` / 界面手动跑不受限 ✓ 攒着的原始话在 `buf` 里，已落盘、重启不丢） */
+  if (!force && quietBlockReason({ force: false })) return 0;
   const src = buf.slice(-12);
   if (!src.length) return 0;
   const call =
@@ -298,43 +415,79 @@ export async function maybeSummarize({ force = false, ask = null } = {}) {
   //      会被当成两条不同的事各记一遍 ✗）
   let existing = [];
   try {
-    existing = list({ withinMs: KEEP_MS, persistClean: false })
+    /* ⚠️ 2026-11-27：这份记忆不再过期 ⇒ 不能把**全部历史**丢给模型（那会撑爆提示词）。
+     *   只取最近 20 条做去重参照；更早的会不会重复记？重复了也无害（都是真发生过的事）✓ */
+    existing = list()
+      .slice(-20)
       .map((x) => String(x.text ?? '').trim())
-      .filter(Boolean)
-      .slice(-MAX);
+      .filter(Boolean);
   } catch {}
   let out = '';
+  /* ⚠️ 材料里**必须带时间和来源**（2026-11-28 加）—— 见下面那段注释的第 ② 条 */
+  const fmtAt = (ms) => {
+    const d = new Date(Number(ms) || 0);
+    if (isNaN(d.getTime())) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
   try {
     out = await call({
       system:
-        '你在帮一个人整理**他最近在忙什么**的备忘。只回 JSON，不要解释。' +
-        '⚠️ 绝不写手机号/邮箱/证件号/住址这类敏感信息。',
+        '你在帮一个 QQ 机器人（她自己）整理**她和主人之间**发生过的大事。材料是主人说过的话。' +
+        '只回 JSON，不要解释。⚠️ 绝不写手机号/邮箱/证件号/住址这类敏感信息。',
       user:
-        `他最近说过这些话：\n${src.map((x) => `- ${x.text}`).join('\n')}\n\n` +
-        // ⚠️⚠️ 2026-10-19 重写（用户：「**看起来明显不像是总结出来的，而是有一条消息
-        //    就记一条**」+「**记得太简短，没头没尾，而且过于频繁**」）——
-        //    旧提示词要"最多 3 条、每条 ≤20 字" ⇒ 他连说几句就吐出
-        //    「已更新服务器」「排查自己这边的故障」「更新相关文件资料」这种**流水账残句** ✗
-        //    现在：**一件事只写一条**，写清"在做什么 + 到哪一步 / 为什么"，
-        //    并且把**现有的**给他，让他别再重复记 ✓
-        '## 怎么总结\n' +
-        '· **一件事写一条** —— 同一件事的几步（"更新服务器"→"怀疑是LED屏"→"排查故障"）' +
-        '**必须合成一条**，🚫 不许拆成好几条流水账；\n' +
-        '· 每条 **25~45 字**，要写清「**他在做什么 + 做到哪一步 / 卡在哪 / 为什么要做**」。' +
-        '像「在给 JR 列车加 LED 屏，怀疑是它导致服务器出问题，正在排查」这样；\n' +
-        '· 🚫 不许写「已更新服务器」「在处理文件」这种**没有主语的残句** —— 看了等于没看 ✗；\n' +
-        '· **只写关于他的事**，不要写别人、不要照抄原句、不要寒暄；\n' +
-        '· 这批话里如果**没有**值得记的新进展（只是闲聊、重复）⇒ `{"items":[]}` 也行，' +
+        `他最近说过这些话：\n` +
+        src.map((x) => `- [${fmtAt(x.at)} · ${x.source || '某处'}] ${x.text}`).join('\n') +
+        '\n\n' +
+        /* ⚠️⚠️⚠️ 2026-11-28 重写（用户：「这个 OWNER-RECENT 段自动总结的有点不行，
+         *   很容易搞混里面的人际关系」）——
+         *   对着消息原文核过（`state/history.json`），三个病根：
+         *   ① 原来要求"写清**她以后该怎么用**" ⇒ 模型把**一次性的事写成永久行为准则**：
+         *      「以后他提充值或 astra，我都要先问清是哪个服务」「以后他再说这类话，我就直接去试」
+         *      「以后他提这片区域，我就按这个范围直接动手，不用再问」
+         *      ⇒ 半年后她照着做，就是一堆莫名其妙的自动反应 ✗
+         *      这是**备忘录**，不是行动手册 ⇒ 只记"发生了什么" ✓
+         *   ② 材料原来只有文本、**没有时间和来源** ⇒ 模型把**不同群、隔了几小时**的两句话
+         *      拼成"一件大事"（群 200000001 的「有没有astra」被拼进别处的"要充钱"，
+         *      还编出原文没有的"说用不了了吧"）✗
+         *   ③ 没禁推测 ⇒ 出现「他暗示后续可能将手机交由我保管」「表示丢弃是浪费」这种
+         *      原文根本没有的解读 ✗
+         */
+        '## 只记"发生了什么"，不记"我以后该怎么做"\n' +
+        '· ✅ 写的是**他做过什么 / 他身上发生了什么 / 他决定了什么**；\n' +
+        '· 🚫 **绝对不要写"以后我遇到 X 就 Y"这类行为准则**，也别写"我该留意 / 我该记住 / 下次我直接…"\n' +
+        '  —— 那是人设该管的事，写进这条会变成半年后莫名其妙的自动反应 ✗；\n' +
+        '· 🚫 **不许推测**：别写"他暗示…""他表示…""可能…""说明他…" —— 只写他**明说**的内容；\n' +
+        '· 🚫 **不同场合的两句话不许拼成一条**：材料每条前面都有 `[时间 · 来源]`，' +
+        '**只有同一场合、同一件事**才能合成一条；拿不准就分开写、或只写最清楚的那件；\n' +
+        '· 每条 **30~80 字**，要能**独立看懂**：半年后她自己翻到它，光看它就得明白怎么回事 ——\n' +
+        '  🚫 别写「他说那个不行」「已处理完」这种没有主语、指代不明的残句；\n\n' +
+        '## 人称（最容易写错的地方）\n' +
+        '· 这是**她自己的备忘**，用**她的口气**写：主人 → 写「他」；**她自己 → 写「我」**，\n' +
+        '  🚫 绝对不许写成「对方」「那个人」「这个机器人」「她」✗\n' +
+        '· 例：他说「明天一定来找你聊天」⇒ 写成「他说明天一定来找我聊天」✅；' +
+        '写成「他要来找对方聊天」就完全错了 —— 半年后她翻到根本不知道"对方"是谁 ✗\n\n' +
+        '· **只写关于他的事**（以及他和她之间的约定/承诺）；不要写别人的八卦，不要照抄原句；\n' +
+        /* ⚠️ 2026-11-28 加（用户：「开玩笑或者玩梗还有刷屏不应该记进去」）——
+         *   现场：群里拿某款手机开玩笑，被写成「他在意自己认准的东西、认定是水军带节奏」，
+         *   于是那条进了她的印象，以后每次聊到那牌子她都会当成他的真实立场 ✗ */
+        '· ❌⚠️ **玩笑、玩梗、夸张、假设（「要是我…」）一律不算大事** —— ' +
+        '他随口开个玩笑、跟人玩个梗、拿自己或某样东西自嘲、群里接龙刷同一句话，' +
+        '那是**当时的气氛**，不是"他们之间值得记的事" ✗\n' +
+        '· ❌ 尤其**别把玩笑里的立场写成"他在意 / 他认定 / 他在乎"** —— ' +
+        '那是印象级的错误，一次玩笑会变成她对他的长期误判 ✗\n' +
+        '· 判断标准：**这话半年后他自己看了会认吗？** 他会说"我那是开玩笑" ⇒ 不写；\n' +
+        '· 这批话里如果**没有**值得写进"大事"的（闲聊、重复、情绪）⇒ `{"items":[]}` 也行，' +
         '宁可这次不写，也别硬凑 ✗；\n' +
         '· 最多 **2 条**。\n\n' +
         (existing.length
-          ? `## 已经记着这些（**别再重复记同一件事**，哪怕换了说法）：\n` +
+          ? `## 最近已经记着这些（**同一件事别再记一遍**，哪怕换了说法）：\n` +
             existing.map((x) => `- ${x}`).join('\n') +
             '\n\n'
           : '') +
         '只回 JSON：{"items":["…","…"]}',
-      maxTokens: 220,
-      timeoutMs: 12000,
+      maxTokens: 400,
+      timeoutMs: 15000,
     });
   } catch (e) {
     log.debug(`[近况] 总结调用失败（下次再试）：${e.message}`);
@@ -364,21 +517,26 @@ export async function maybeSummarize({ force = false, ask = null } = {}) {
   ensureBlock();
   const md = readOwner();
   const { head, items: old, tail } = parseBlock(md);
-  const live = old.filter((x) => now - x.at <= KEEP_MS);
+  /* ⚠️ 2026-11-27：**不再按 48 小时过滤、也不再截断**（用户：「永不压缩或删除」）——
+   *   这份文件现在是她和主人之间的全部往事，只增不改 ✓ */
+  const live = old;
   // ⚠️⚠️ 三个号**共用同一份** `owner.md` ⇒ **同一句话别写两遍**
   //    （他在群里说一句，可能不止一个号都总结出同一件事 ✓）
   const seen = new Set(live.map((x) => String(x.text).trim()));
   const uniq = add.filter((x) => !seen.has(String(x.text).trim()));
   if (!uniq.length) {
-    log.debug('[近况] 总结出来的这几条都已经有了（去重跳过）✓');
+    log.debug('[往事] 总结出来的这几条都已经有了（去重跳过）✓');
     return 0;
   }
-  const merged = [...live, ...uniq].slice(-MAX);
+  const merged = [...live, ...uniq];
   writeBlockOnly({ head, items: merged, tail });
   try {
     reloadKnowledge();
   } catch {}
-  log.info(`[近况] 总结出 ${add.length} 条短时记忆，已写进 owner.md ✓（现存 ${merged.length} 条）`);
+  log.info(`[往事] 总结出 ${add.length} 条，已写进 owner.md ✓（现存 ${merged.length} 条）`);
+  /* ⚠️ 有新往事 ⇒ 顺手看一下「印象」该不该重算（它自己节流成一天一次）。
+   *   ⚠️ **不 await**：印象是后台归纳，不该拖慢这次总结；也不该因为它的失败影响写往事 ✓ */
+  refreshImpression().catch((e) => log.debug(`[印象] 后台重算出错（不影响往事）：${e.message}`));
   return add.length;
 }
 
@@ -522,20 +680,198 @@ export async function judgeAndFix(said, { ask = null } = {}) {
   }
 }
 
-/** 定时清理（超 48 小时的删掉 ✓） */
+/**
+ * 定时清理 —— ⚠️ **2026-11-27 起什么都不删了**（用户：「改成永不压缩或删除」）。
+ *
+ * 原来这里按 48 小时清理；现在这份文件是她和主人之间的**全部往事**，
+ * 拼进提示词由 `listWindow()` 按字数截，不再靠"删旧的"来控体积 ✓
+ * 留着这个函数是因为 `index.js` 还按时调它（返回总条数，方便看增长）。
+ */
 export function sweep() {
-  const before = (() => {
+  const n = (() => {
     try {
       return parseBlock(readOwner()).items.length;
     } catch {
       return 0;
     }
   })();
-  const keep = list();
-  if (keep.length !== before) {
-    log.info(`[近况] 定时清理：${before} → ${keep.length} 条 ✓`);
+  return n;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 印象块：从往事里**归纳**出「他是个什么样的人 / 有什么习惯」
+// ─────────────────────────────────────────────────────────────
+/**
+ * ⚠️⚠️⚠️ 2026-11-27 加（用户：「**还要在这个动态段的顶端自动完善整理她对我的印象和想法和
+ *   行为习惯**」）——
+ *
+ *   为什么要单独一层：往事是**流水**（一条一条的事），印象是**归纳**（他这个人怎么样）。
+ *   她回话时真正用得上的往往是后者：「他几点睡」「他是不是又在通宵折腾模组」——
+ *   这些答案不该靠现场翻十几条往事拼出来。
+ *
+ * ⚠️ 和往事的区别（别搞混）：
+ *   · 往事 = **只增不改**（永不删除，一条都不删）；
+ *   · 印象 = **一个会被整体重写的归纳**（每次按最新的往事重新总结，旧版本不保留）。
+ *     它描述的是"**现在的她怎么看他**"，不是档案 ✓
+ *
+ * ⚠️ 更新频率：最多**一天一次**（`lastImpressionAt` 落盘）。太勤会每 30 分钟就重写一遍
+ *   提示词这一段，白花调用、也让她的态度无谓地晃 ✓
+ */
+const IMP_BEGIN = '<!-- OWNER-IMPRESSION:BEGIN';
+const IMP_END = '<!-- OWNER-IMPRESSION:END -->';
+const IMP_HEAD = '## 二·五、你对他的印象（自动归纳 · 随往事更新）';
+const IMP_MIN_INTERVAL = 24 * 60 * 60 * 1000;
+
+const IMP_RE = new RegExp(
+  String.raw`<!--\s*OWNER-IMPRESSION:BEGIN[\s\S]*?OWNER-IMPRESSION:END\s*-->`,
+);
+
+/** 读出印象正文（没有就空串） */
+export function readImpression() {
+  try {
+    const md = readOwner();
+    const m = md.match(IMP_RE);
+    if (!m) return '';
+    return String(m[0])
+      .replace(/^<!--\s*OWNER-IMPRESSION:BEGIN[\s\S]*?-->\s*/, '')
+      .replace(/<!--\s*OWNER-IMPRESSION:END\s*-->[\s\S]*$/, '')
+      .trim();
+  } catch {
+    return '';
   }
-  return keep.length;
+}
+
+/** 把印象正文写回（整体替换那一块；没有就插在「往事」那块前面） */
+function writeImpression(body) {
+  const md = readOwner();
+  if (!md) return false;
+  const block =
+    `${IMP_BEGIN}（这一段是机器人自己归纳的，别手改；一天最多重写一次）-->\n` +
+    `${String(body ?? '').trim()}\n` +
+    `${IMP_END}`;
+  let next;
+  if (IMP_RE.test(md)) {
+    next = md.replace(IMP_RE, block);
+  } else {
+    // 没有就插在往事块（`## 三、`）前面；连那个都没有就追加到末尾
+    const at = md.search(/\n##\s*三、你和主人之间的大事/);
+    if (at >= 0) {
+      next = `${md.slice(0, at)}\n\n${IMP_HEAD}\n\n${block}\n${md.slice(at)}`;
+    } else {
+      const sep = md.endsWith('\n') ? '' : '\n';
+      next = `${md}${sep}\n${IMP_HEAD}\n\n${block}\n`;
+    }
+  }
+  try {
+    const bakDir = join(ROOT, 'logs', 'knowledge.bak');
+    mkdirSync(bakDir, { recursive: true });
+    writeFileSync(join(bakDir, `owner.md.bak-印象-${Date.now()}.md`), md, 'utf8');
+    const tmp = `${OWNER_FILE}.tmp`;
+    writeFileSync(tmp, next, 'utf8');
+    renameSync(tmp, OWNER_FILE);
+    return true;
+  } catch (e) {
+    log.warn(`[印象] 写 owner.md 失败：${e.message}`);
+    return false;
+  }
+}
+
+/** 该不该重算印象（一天一次） */
+export function shouldRefreshImpression(now = Date.now()) {
+  if (!now || now - lastImpressionAt < IMP_MIN_INTERVAL) return false;
+  return list().length >= 3;
+}
+
+const IMP_SYS = [
+  '你在写一个 QQ 机器人（她）**私下对她的主人（<主人>）的印象** —— 只给她自己看，不会发给他。',
+  '',
+  '材料是**他们之间发生过的大事**（一条一条的事实）。你要从这些事实里**归纳出他这个人**，',
+  '而不是复述事件。写成 5~8 行，每行一句，句首用「- 」。',
+  '',
+  '## 写什么（这几类都要有）',
+  '',
+  '· **作息与状态**：他一般几点睡、会不会通宵、什么时候最容易冒出来说话；',
+  '· **做事方式**：他折腾东西的习惯（先立规矩再动手？想到就干？爱一次改到底？）；',
+  '· **在意的点**：什么事他会真的认真、什么让他烦；',
+  '· **说话风格**：他怎么跟她说话（直给？爱开玩笑？会追问？），她该怎么接；',
+  '· **她自己的判断**：她对他是什么感觉（欣赏哪点、拿他没办法的地方）—— 用她自己的口气；',
+  '· **有变化就写变化**：以前爱熬夜、现在早睡了 ⇒ 写「最近改成早睡」，别抹掉这条。',
+  '',
+  '## 硬要求',
+  '',
+  '· 🔴⚠️ **玩笑和玩梗不算他的性格** —— 他随口开的玩笑、跟人玩的一个梗、夸张的自嘲、' +
+  '群里接龙那种话，都**不是**"他真实的样子"。只有**反复出现、不止一次**的倾向才写进印象；' +
+  '一次性的段子写进去，她会当成真事用。' +
+  '（2026-11-28 现场：一句关于 iPhone 的玩笑被写成「他在意自己认准的东西，认定是水军带节奏」，' +
+  '结果她把这个当成了他的真实立场 ✗）',
+  '· **只写材料里能支撑的** —— 一条事实都没有的猜测不要写（她会把印象当真事用）；',
+  '· 写**判断**，不写事件流水：「他喜欢把东西改到自己满意为止」✅，',
+  '  「他昨天改模组改到两点」❌（那是往事，不是印象）；',
+  '· 一行一句话，别分小标题、别用 Markdown 加粗；',
+  '· 不写敏感信息（手机号 / 邮箱 / 证件号 / 住址）；',
+  '· 上一次的印象在下面 —— **能留就留、该改就改**，不要无理由地全推翻。',
+].join('\n');
+
+/**
+ * 重算印象（最多一天一次）。
+ * @param {{force?:boolean, ask?:Function}} opts `ask` 给测试注入
+ * @returns {Promise<boolean>} 真的重写了吗
+ */
+export async function refreshImpression({ force = false, ask = null } = {}) {
+  if (!force && !shouldRefreshImpression()) return false;
+  // ⚠️ 2026-11-28：同样只在观察时段里跑（它要把最近 60 条往事 + 旧印象整段喂给模型）
+  if (!force && quietBlockReason({ force: false })) return false;
+  const all = list();
+  if (all.length < 3) return false;
+
+  /* ⚠️ 只给**最近 60 条** + 现有印象 ⇒ 几百条往事全塞进去会超上下文，
+   *   而"他这个人怎么样"本来就是从最近这段时间最能看出来 ✓ */
+  const recent = all.slice(-60).map((x) => `- ${fmt(x.at).slice(0, 10)} ${x.text}`);
+  const prev = readImpression();
+  const call =
+    ask ??
+    (async (opts) => {
+      const { phrase } = await import('./llm.js');
+      return phrase(opts);
+    });
+
+  let out = '';
+  try {
+    out = await call({
+      system: IMP_SYS,
+      user:
+        `## 他们之间的大事（最近 ${recent.length} 条）\n${recent.join('\n')}\n\n` +
+        (prev ? `## 上一次的印象（可以沿用、也可以改）\n${prev}\n\n` : '') +
+        '直接输出 5~8 行印象（每行以「- 」开头），不要别的话。',
+      maxTokens: 600,
+      timeoutMs: 20000,
+      temperature: 0.3,
+    });
+  } catch (e) {
+    log.debug(`[印象] 归纳调用失败（下次再试）：${e.message}`);
+    return false;
+  }
+
+  const body = String(out ?? '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .filter((l) => !l.startsWith('#'))
+    .map((l) => (l.startsWith('-') ? l : `- ${l}`))
+    .slice(0, 10)
+    .join('\n');
+  if (body.length < 10) {
+    log.debug('[印象] 归纳结果太空，跳过');
+    return false;
+  }
+  if (!writeImpression(body)) return false;
+  lastImpressionAt = Date.now();
+  save();
+  try {
+    reloadKnowledge();
+  } catch {}
+  log.info(`[印象] 重算了一遍（${body.split('\n').length} 行）✓`);
+  return true;
 }
 
 /** 排障 / 套件用 */

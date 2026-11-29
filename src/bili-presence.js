@@ -25,6 +25,7 @@
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { stateDir } from './config.js';
+import * as holiday from './holiday.js';
 
 const file = () => join(stateDir(), 'bili-presence.json');
 const dayKey = (d = new Date()) =>
@@ -75,8 +76,46 @@ function loadDay(day) {
   return next;
 }
 
+/**
+ * 今天上不上学（和工作日 / 假期表一致）。
+ * ⚠️⚠️ 改这里的时段要和 `bot.js` 的 `whereAmI()` **一起改** —— 两处都是"她的一天"，
+ *    一处说"在教室上课"、另一处说"在客服室"，模型只能自己挑一个，必然打架 ✗
+ */
+function isSchoolDay(at = new Date()) {
+  try {
+    if (holiday.on(at.getTime())?.off === true) return false;
+  } catch {
+    /* 假期表读不到就当上学日（宁可保守：白天在教室比在客服室安全） */
+  }
+  const dow = at.getDay();
+  return dow >= 1 && dow <= 5;
+}
+
+/**
+ * 上学日白天她**在学校** —— 这一档必须压住下面那些"在客服室"的文案。
+ *
+ * ⚠️⚠️ 2026-11-27 加（用户截图）：她在思考里发现冲突 ——
+ *    「提示词【你此刻的状态】说『在客服室待着，没什么人』，但时间表说 08 点应该在教室里上课」。
+ *    真因就是这个函数原来**完全不看日程**：`h < 11` 一律「在客服室」，
+ *    于是每个上学日的早上 8-11 点、下午 1-5 点，她都被塞进客服室 ✗
+ *    而她的人设是**羽丘高一学生，白天在教室、放学后才去客服室** ✓
+ */
+function schoolActivity(h, r) {
+  if (h < 8) return null;
+  if (h < 12) return { text: '在教室上课（手机静音，回得慢、有时候干脆看不到）', energy: 0.5, mood: -0.12 };
+  if (h < 14) {
+    return r('a') > 0.5
+      ? { text: '午休，在教室吃午饭', energy: 0.6, mood: 0.1 }
+      : { text: '午休，趴在桌上眯了一会儿', energy: 0.55, mood: 0.04 };
+  }
+  if (h < 15) return { text: '下午的课，快放学了', energy: 0.45, mood: -0.06 };
+  if (h < 18) return { text: '放学后刚到客服室（排班打工）', energy: 0.6, mood: 0.06 };
+  if (h < 22) return { text: '在客服室（晚班），手头有几单', energy: 0.55, mood: -0.03 };
+  return null;
+}
+
 /** 按小时段推「此刻在干什么」—— 同一小时结果固定 */
-function activityOf(h, day, base) {
+function activityOf(h, day, base, at = new Date()) {
   const r = (k) => hash01(`${day}:${h}:${k}`);
   if (h >= 0 && h < 6) {
     return r('a') > 0.75
@@ -85,6 +124,11 @@ function activityOf(h, day, base) {
   }
   if (h < 8) {
     return { text: base.earlyBird ? '刚起来，还没完全清醒' : '赖在床上不想起', energy: 0.35, mood: -0.05 };
+  }
+  /* ⚠️ 上学日：白天在学校，**先判这一档**（别让下面"在客服室"抢走） */
+  if (isSchoolDay(at)) {
+    const sa = schoolActivity(h, r);
+    if (sa) return sa;
   }
   if (h < 11) {
     return base.busyDay
@@ -119,7 +163,7 @@ export function now(at = new Date()) {
   const day = dayKey(at);
   const base = loadDay(day);
   const h = at.getHours();
-  const a = activityOf(h, day, base);
+  const a = activityOf(h, day, base, at);
   const energy = Math.max(0, Math.min(1, a.energy + (base.earlyBird ? -0.05 : 0.05)));
   const mood = Math.max(-1, Math.min(1, (base.baseMood - 0.5) * 1.2 + a.mood));
 

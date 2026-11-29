@@ -22,7 +22,6 @@ const SHARED = new Set([
   'owner.md',
   'relationship.md',
   'friends.md',
-  'recent-events.md',
   'nicknames.md',
   'memes.md',
   'memes-auto.md',
@@ -201,14 +200,12 @@ export function memoryOverview(kdir) {
     title: '群里的印象',
     desc:
       '她自己在群里攒下来的：谁是谁、什么性格、群里发生过什么。' +
-      '这一段由「群观察」自动维护（每群每 30 分钟到 6 小时跑一次），界面只读 —— ' +
+      '这一段由「群观察」自动维护（只在那几个 20 分钟的观察窗口里跑），界面只读 —— ' +
       '要改就直接打开整份文件改（那样会被下次观察重新融合）。',
-    items: pick([
-      segInfo(kdir, 'group-memory.md', 'AUTO-OBSERVE', '共享群记忆', '所有群共用的那一份（老数据在这里）', {
-        readonly: true,
-      }),
-      ...groups,
-    ]),
+    /* ⚠️ 2026-11-28：**共享的 `group-memory.md` 那一项删掉了**（文件已删，用户选的 C）——
+     *   它的内容本来就是"所有群写在一个文件里"的遗留 ⇒ 展示出来也只会让人以为记忆串群了 ✗
+     *   ⇒ 这里只剩**每个群自己的** `groups/<群号>.md` ✓ */
+    items: pick([...groups]),
   });
 
   // ② 主人与熟人（这几份是各号共用的 ⇒ 副号也能看到同一个主人）
@@ -217,14 +214,28 @@ export function memoryOverview(kdir) {
     title: '主人与熟人',
     desc:
       '关于你、你的朋友、你和她的相处事实。⚠️ 写进来她会当成真事记着。' +
-      '（`owner.md` 里除了这段「近况」，其余是你本人的静态资料 —— 在「知识库」页改。）',
+      '（`owner.md` 里除了下面这两段，其余是你本人的静态资料 —— 在「知识库」页改。）',
     items: pick([
+      /* ⚠️⚠️ 2026-11-27 改（用户：「改成 bot 和主人之间的大事，然后改成永不压缩或删除，
+       *   但是设定一个要拼进模型的窗口」）——
+       *   这一条原来是「你最近在忙什么（48 小时自动消失）」；现在它是**永久**的往事本，
+       *   每轮只把最近 3,000 字拼进提示词，更早的靠工具「翻记忆」现查 ✓ */
       segInfo(
         kdir,
         'owner.md',
         'OWNER-RECENT',
-        '你最近在忙什么',
-        '机器人自己攒的，超过 48 小时自动消失；这一段就是「你对主人的动态记忆」',
+        '你和主人之间的大事（永久保存）',
+        '机器人自己攒的，**一条都不删**。每轮只把最近 3,000 字拼进提示词；' +
+          '更早的她自己要翻时会用工具「翻记忆」现查。',
+      ),
+      segInfo(
+        kdir,
+        'owner.md',
+        'OWNER-IMPRESSION',
+        '她对他的印象（自动归纳）',
+        '从上面的往事里归纳出来的"他是个什么样的人"：作息、做事方式、在意的点、说话风格。' +
+          '一天最多重写一次，拼在提示词里往事那段的最上面。',
+        { readonly: true },
       ),
       info(kdir, 'relationship.md', '你和她的关系', '相处方式、称呼、约定'),
       info(kdir, 'friends.md', '熟人 / 朋友', '你现实里的朋友、老同学（谁问都读）'),
@@ -341,8 +352,6 @@ export function memoryOverview(kdir) {
 
   // 她已经认识的人（只读聚合视图，数据来自上面那几份群记忆）
   const peopleKnown = recognize(kdir);
-  // 最近发生的事（汇总各群记忆的「大事」）
-  const recent = recentEvents(kdir);
 
   // 还没做的（现在两件都做完了，留着这个字段给界面用）
   const planned = [];
@@ -351,7 +360,6 @@ export function memoryOverview(kdir) {
   return {
     sections: sections.filter((s) => s.items.length || s.key === 'diary'),
     recognize: peopleKnown,
-    recent,
     planned,
   };
 }
@@ -382,65 +390,15 @@ function normName(raw) {
 }
 
 /**
- * 「最近发生的事」—— 从各群记忆的「大事」那节汇总出来（只读）。
+ * ⚠️ 2026-11-28 **这里原来有个 `recentEvents()`，整个删掉了**（用户：「把 webui 的这个
+ *   也删掉，和前面功能重复了」）——
+ *   它是记忆页末尾那张「最近发生的事」卡片，数据来自各群记忆的「大事」；
+ *   而那几份「大事」在上面**各群资料库那张卡片里已经能看到一遍** ⇒ 纯重复展示 ✗
  *
- * ⚠️ 为什么不是直接显示 `knowledge/recent-events.md`（2026-11-27 用户问「为什么都是空的」）：
- *    那份文件的文件头写着"她自己可以用 `[工具:记住]` 追加" —— 但 `记住` 工具化之后走的是
- *    `learn()`（写 learned / server-*），**根本没人往这个文件里写** ⇒ 那格永远是空的。
- *    所以这里改成汇总**真实在产生**的东西：群记忆里每批观察写下的「大事」。
- *    ⚠️ 那个文件仍然保留（他自己手写的那份），下面 `handwritten` 把它带出来。
- * @returns {{items:Array<{text:string,from:string}>, handwritten:boolean}}
+ *   ⚠️⚠️ **提示词那边不受影响**（两处都还在，别跟着删）：
+ *     · lite ⇒ `prompt-lite.js` 的 `recentEventsBlock()`（按群读 `knowledge/groups/<群号>.md`）
+ *     · 全量 ⇒ `bot.buildSystemPrompt()` 里的「这个群最近发生的事」
  */
-export function recentEvents(kdir) {
-  const seen = new Set();
-  const items = [];
-  const push = (text, from) => {
-    const t = String(text ?? '')
-      .replace(/^\s*[-*·]\s*/, '')
-      .replace(/\*\*/g, '')
-      .trim();
-    if (!t || t.length < 6) return;
-    const key = t.replace(/\s+/g, '').slice(0, 14);
-    if (seen.has(key)) return;
-    seen.add(key);
-    items.push({ text: t, from });
-  };
-
-  const scan = (dir, rel, from) => {
-    const got = readSegment(dir, rel, 'AUTO-OBSERVE');
-    if (!got) return;
-    const parts = got.body.split(/^#{2,3}\s*大事/m);
-    if (parts.length < 2) return;
-    for (const line of parts[1].split('\n')) {
-      if (/^#{2,3}\s/.test(line.trim())) break; // 到下一节就停
-      push(line, from);
-    }
-  };
-  scan(kdir, 'group-memory.md', '共享');
-  try {
-    for (const f of readdirSync(join(kdir, 'groups'))) {
-      if (!f.endsWith('.md')) continue;
-      scan(kdir, `groups/${f}`, f.replace(/\.md$/, ''));
-    }
-  } catch {
-    /* 没有 groups/ */
-  }
-
-  // 他自己手写的那份（`recent-events.md`）—— 只判断"有没有真内容"，不当主展示
-  let handwritten = false;
-  try {
-    const raw = readFileSync(join(kdir, 'recent-events.md'), 'utf8');
-    handwritten = raw
-      .split('\n')
-      .filter((l) => l.trim().startsWith('-') || /^\s*[^#>（(].{5,}$/.test(l))
-      .filter((l) => !/^[#>\s]*$/.test(l))
-      .some((l) => !/还没记|同上/.test(l));
-  } catch {
-    /* 没有这份文件 */
-  }
-
-  return { items: items.slice(0, 30), handwritten };
-}
 
 /**
  * 她对每一个人的认识 —— 把散在各个群记忆「### 群友」那一节里的
@@ -500,7 +458,7 @@ export function recognize(kdir) {
     }
   };
 
-  scan(kdir, 'group-memory.md', '共享');
+  /* ⚠️ 2026-11-28：不再扫共享的 `group-memory.md`（已删）—— 只认各群自己的资料库 ✓ */
   try {
     for (const f of readdirSync(join(kdir, 'groups'))) {
       if (!f.endsWith('.md')) continue;

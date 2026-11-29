@@ -37,9 +37,10 @@ function readMd(dir, name, title) {
 /** 当前这个群 / 这个人能看的记忆文件清单（**不含别的群**） */
 function memoryFiles(gid) {
   const out = [];
-  // ① 本号的知识目录（群记忆、主人资料、学习档案都在这儿）
+  // ① 本号的知识目录（主人资料、学习档案都在这儿）
+  /* ⚠️ 2026-11-28：不再读共享的 `group-memory.md`（文件已删，用户选的 C）——
+   *   群里的记忆一律走下面 ② 的「**当前群**自己的资料库」，绝不跨群 ✓ */
   const kdir = knowledgePrivateDir();
-  out.push(...readMd(kdir, 'group-memory.md', '群记忆'));
   out.push(...readMd(kdir, 'owner.md', '主人的资料'));
   out.push(...readMd(kdir, 'learned.md', '她学过的（被纠正过的错）'));
   // ② 当前群自己的资料库

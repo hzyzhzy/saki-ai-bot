@@ -52,6 +52,33 @@ const FILE = process.env.QQBOT_NAMES_FILE
 let nick = new Map();
 /** gid -> (uid -> 群名片) */
 let card = new Map();
+/**
+ * ⚠️⚠️ 2026-11-27 加（用户：「判断错了，应该是那个 10000004 的号」）——
+ * **人自己起的叫法 → QQ 号**（`state/aliases.json`，程序只读不写，手改安全）。
+ * 为什么需要：群里「爱音」这种叫法跟名字表里的字样**对不上**
+ * （那个号昵称是 `Ch1hayaAnonQWQ`、名片是「是bro的大豆」）
+ * ⇒ 靠"包含匹配"只会撞上另一个昵称里带"爱音"的群友 ✗
+ * ⇒ 有一份显式对照，认人就准了，也不用她去猜 ✓
+ */
+let alias = new Map();
+const ALIAS_FILE = process.env.QQBOT_ALIAS_FILE
+  ? join(ROOT, process.env.QQBOT_ALIAS_FILE)
+  : join(STATE_DIR, 'aliases.json');
+
+function loadAliases() {
+  try {
+    if (!existsSync(ALIAS_FILE)) return;
+    const j = JSON.parse(readFileSync(ALIAS_FILE, 'utf8'));
+    alias = new Map(
+      Object.entries(j ?? {})
+        .filter(([k, v]) => k && (typeof v === 'string' || typeof v === 'number') && String(v).trim())
+        .map(([k, v]) => [String(k).trim().toLowerCase(), String(v).trim()]),
+    );
+  } catch (e) {
+    log.debug(`叫法表读不了（不影响别的）：${e.message}`);
+    alias = new Map();
+  }
+}
 
 let dirty = false;
 let timer = null;
@@ -82,6 +109,9 @@ export function reload() {
     nick = new Map();
     card = new Map();
   }
+  // ⚠️ 叫法表单独读（它跟名字表是两件事，坏一个不影响另一个）
+  loadAliases();
+  if (alias.size) log.debug(`叫法表已载入：${alias.size} 条（人怎么叫 → QQ 号）`);
 }
 
 function save() {
@@ -242,18 +272,52 @@ export function noteFromList(groupId, list) {
 export function findByName(name, groupId = '') {
   const q = String(name ?? '').trim().toLowerCase().replace(/^@/, '');
   if (!q) return '';
+  /* ⚠️ 2026-11-27：**先查叫法表**（人自己起的叫法 → QQ 号）。
+   *   现场：<主人> 说「爱音」，那个号昵称是 `Ch1hayaAnonQWQ`、名片是「是bro的大豆」，
+   *   而名字表里另一个群友昵称里带"爱音" ⇒ 包含匹配会认错人 ✗ */
+  const byAlias = alias.get(q);
+  if (byAlias) return byAlias;
+  /* ⚠️ 2026-11-27：**纯数字 = QQ 号**，直接用（最准的标识；名字表里没有号码这种"名字"） */
+  /* 太短的数字（<5 位）既不是号码也不像名字 ⇒ 直接不认，
+   * 别掉进"包含匹配"里瞎撞 ✗ */
+  if (/^\d+$/.test(q)) return /^\d{5,12}$/.test(q) ? q : '';
   const g = String(groupId ?? '').trim();
   const pools = [];
   const m = g ? card.get(g) : null;
   if (m) pools.push(m);
   pools.push(nick);
-  for (const pool of pools) {
-    for (const [uid, n] of pool) if (String(n ?? '').trim().toLowerCase() === q) return uid;
+  /* ⚠️⚠️ 2026-11-27 改（用户：「判断错了，应该是那个 10000004 的号」+「@ 错人比不提醒更糟」）——
+   *   精确同名原来是**拿到第一个就返回** ⇒ 名字表里有两个号都叫「<主人>」「Anon」时，
+   *   会随 Map 顺序认到**另一个** ⇒ @ 错人 ✗
+   *   ⇒ 分级 + 唯一才认：
+   *     ① 本群群名片精确（唯一 ⇒ 认；多个 ⇒ 空）
+   *     ② 全局昵称精确（唯一 ⇒ 认；多个 ⇒ 空）
+   *     ③ 包含匹配（唯一 ⇒ 认；多个 ⇒ 空）
+   *   ⚠️ 本群里群名片只有一个 ⇒ 就用它，哪怕全局还有同名的 ✓ */
+  const exactIn = (pool) => {
+    const s = new Set();
+    if (!pool) return s;
+    for (const [uid, n] of pool) if (String(n ?? '').trim().toLowerCase() === q) s.add(uid);
+    return s;
+  };
+  if (m) {
+    const s = exactIn(m);
+    if (s.size === 1) return [...s][0];
+    if (s.size > 1) return '';
   }
-  for (const pool of pools) {
-    for (const [uid, n] of pool) if (String(n ?? '').trim().toLowerCase().includes(q)) return uid;
+  {
+    const s = exactIn(nick);
+    if (s.size === 1) return [...s][0];
+    if (s.size > 1) return '';
   }
-  return '';
+  const loose = new Set();
+  for (const pool of pools) {
+    for (const [uid, n] of pool) {
+      const s = String(n ?? '').trim().toLowerCase();
+      if (s && s.includes(q)) loose.add(uid);
+    }
+  }
+  return loose.size === 1 ? [...loose][0] : '';
 }
 
 /**

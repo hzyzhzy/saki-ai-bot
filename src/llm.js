@@ -442,8 +442,10 @@ const FALLBACK_HOLD_MS = 2 * 60 * 1000;
  *    连续 3 次 402/401 ⇒ 暂停 **10 分钟**，期间一个字节都不发 ✓ */
 const DEAD_HOLD_MS = 10 * 60 * 1000;
 
-/** 现在的"优先级列表"：providers 数组（**顺序 = 优先级，第 0 个就是主模型**） */
-function providerChain() {
+/** 现在的"优先级列表"：providers 数组（**顺序 = 优先级，第 0 个就是主模型**）
+ *  ⚠️ 2026-11-30 导出（用户：「vision 的模型应该完全跟随 providers 的设置」）——
+ *    `vision.js` 要用**同一条链**去识图，不再自己配 model / baseURL ✓ */
+export function providerChain(ignoreAuto = false) {
   const l = config.llm || {};
   const list = (Array.isArray(l.providers) ? l.providers : [])
     .filter((p) => p && p.baseURL)
@@ -496,7 +498,23 @@ function providerChain() {
     const filtered = list.filter((x) => !/127\.0\.0\.1|localhost|0\.0\.0\.0/i.test(String(x.baseURL ?? '')));
     if (filtered.length) out = filtered; // 全剔完就还是用原来的（别把链弄空）
   }
-  if (l.autoFallback === false) return out.slice(0, 1);
+  /* ⚠️⚠️⚠️ 2026-11-28 改（用户：「**开启走云端我测试一下**」）——
+   *
+   *   现场：单槽下只要插一条辅助请求（哪怕只有 788 token 的 `owner-recent`），
+   *   紧接着的 `bot` 就只能复用 35,533（77~78%），要多算 10,200 token ≈ 5.7 秒 ✗
+   *   试过 `--parallel 2` 分槽 —— **无效**：llama.cpp 按 LRU 分配，辅助请求照样跑回主槽
+   *   （日志实证 `id 0 | LRU, n_tokens = 1121` 把 `46020` 冲掉了）。
+   *   加 checkpoint / 改 `-cms` —— 也无效（`cached` 一直 35,533 一个 token 没变）。
+   *   ⇒ **唯一能真正隔开的是"不同端点"** = 辅助请求走云端。
+   *
+   *   可 `autoFallback: false`（用户的开关）原来会把链砍成 `slice(0, 1)` ⇒ 只剩本地一座 ⇒
+   *   `noLite: true` 找不到可跳的家 ⇒ 那些请求只能落本地。
+   *
+   *   ⇒ `ignoreAuto` 只由 `noLite` 传：`autoFallback` 管的是"**主聊天**要不要跨家兜底"，
+   *     `noLite` 管的是"**这个请求明确不许用本地**" —— 两件事不该互相牵连 ✓
+   *   🚫 **不动用户的 `autoFallback` 值**（配置里还是 false，主聊天的行为一个字没变）。
+   */
+  if (l.autoFallback === false && !ignoreAuto) return out.slice(0, 1);
   return out;
 }
 
@@ -865,6 +883,20 @@ export function lastUsedModel() {
   return { ...LAST_OK };
 }
 
+/* ⚠️⚠️⚠️ 2026-11-27 加**正在进行的模型调用计数**（用户：「**重启的时候能不能不要打断模型的
+ *   生成过程**」）——
+ *
+ *   重启是硬杀进程（`Stop-Process -Force`），模型吐到一半的字直接没了。要减少这种损失，
+ *   重启前得先知道「现在有没有在生成」⇒ 有个准确的计数就行。
+ *
+ *   ⇒ 放在 `streamChat` 里最可靠：**所有**模型调用（主聊天 / 说话判断 / 识图 / 润色 / 总结）
+ *     都从这儿过 ⇒ 一进一出各 +/-1 ⇒ `activeCalls() > 0` 就说明还有活没干完 ✓
+ *   ⚠️ 用 `try/finally` 保证异常路径也会减回来（否则一次超时就把计数永久钉住）✗ */
+let ACTIVE_CALLS = 0;
+export function activeCalls() {
+  return ACTIVE_CALLS;
+}
+
 /** 手动复位（界面上"立刻回主模型"用） */
 export function llmFallbackReset() {
   FO.level = 0;
@@ -937,27 +969,61 @@ const failKind = (e) => {
  * @param {string} label 日志里显示是哪个调用
  */
 export async function withFallback(fn, label = '') {
-  try {
-    const r = await fn();
-    noteLlmOk();
-    return r;
-  } catch (e) {
-    if (isHardFail(e)) {
-      const changed = noteLlmFailure(`${label ? label + '：' : ''}${e.message}`, failKind(e));
-      // ⚠️ 刚降级 ⇒ **立刻用新的一级重试一次**（别让用户白等这一条）
-      if (changed) {
+  /* ⚠️⚠️⚠️ 2026-11-29 加：**临时性错误先同家重试，再谈降级**（用户：「遇到这两种错误
+   *   要先自动重试再降级」）——
+   *
+   *   现场（11-29 11:24:06，群 200000001）：
+   *     `生成失败: LLM 接口返回 429 :: {"message":"Principal RPM limit exceeded",
+   *      "type":"STRAVIA_RPM_LIMIT"}` ⇒ 一次都没重试，直接回「刚卡了一下，你再说一遍行吗」✗
+   *   而中转站那个 RPM 是**每分钟请求数**限流 ⇒ 等几百毫秒就恢复了，
+   *   一次不试就认输，纯亏 ✗
+   *
+   *   ⇒ 对**可重试**的（429 限流 / 502 空响应 / 503 / 504 / fetch failed / 超时 / 连接被重置）
+   *     先**同家重试 2 次**（退避 600ms → 1500ms），都还不行才走原来的降级
+   *     （`noteLlmFailure` + 立刻用新档再试一次）✓
+   *   ⚠️ 401 / 402 / 403（密钥错、欠费）**不重试** —— 那几条原来就是"立即停"，别改 ✗ */
+  const RETRYABLE_RE =
+    /429|502|503|504|rate.?limit|RPM|too many requests|overloaded|temporarily|fetch failed|ECONNRESET|ETIMEDOUT|socket hang up/i;
+  const RETRY_DELAYS = [600, 1500];
+  let lastErr = null;
+  for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt += 1) {
+    try {
+      const r = await fn();
+      noteLlmOk();
+      return r;
+    } catch (e) {
+      lastErr = e;
+      const msg = String(e?.message ?? '');
+      if (RETRYABLE_RE.test(msg) && attempt < RETRY_DELAYS.length) {
+        const wait = RETRY_DELAYS[attempt];
         try {
-          const r = await fn();
-          noteLlmOk();
-          return r;
-        } catch (e2) {
-          if (isHardFail(e2)) noteLlmFailure(`${label}（重试）：${e2.message}`, failKind(e2));
-          throw e2;
-        }
+          log.warn(
+            `[模型] ${label ? label + '：' : ''}第 ${attempt + 1} 次失败（${msg.slice(0, 70)}）` +
+              ` ⇒ ${wait}ms 后同家重试`,
+          );
+        } catch {}
+        await new Promise((r) => setTimeout(r, wait));
+        continue;
+      }
+      break;
+    }
+  }
+  const e = lastErr ?? new Error('模型调用失败');
+  if (isHardFail(e)) {
+    const changed = noteLlmFailure(`${label ? label + '：' : ''}${e.message}`, failKind(e));
+    // ⚠️ 刚降级 ⇒ **立刻用新的一级重试一次**（别让用户白等这一条）
+    if (changed) {
+      try {
+        const r = await fn();
+        noteLlmOk();
+        return r;
+      } catch (e2) {
+        if (isHardFail(e2)) noteLlmFailure(`${label}（重试）：${e2.message}`, failKind(e2));
+        throw e2;
       }
     }
-    throw e;
   }
+  throw e;
 }
 
 /** 兼容老写法：原来 `llmCfg` 是常量箭头函数，别处可能直接引用 */
@@ -1009,7 +1075,29 @@ function toolLine(name, argsJson) {
   return kv.length ? `${cn} · ${kv.join(' / ')}` : cn;
 }
 
+/* ⚠️⚠️⚠️ 2026-11-27 加**包装层**（用户：「重启的时候别打断模型的生成过程」）——
+ *
+ *   重启是硬杀进程，模型吐到一半的字直接没了。想减少损失，重启前得知道
+ *   「现在到底有没有在生成」⇒ 这里给每次调用套一层计数（进 +1、出 -1）。
+ *
+ *   ⚠️ 为什么用"改名 + 包装"而不是在原函数里加 `try/finally`：
+ *      原函数是 `async function*`（generator）+ 200 多行，直接在它外面套 try
+ *      要把整个函数体重排一次缩进（几百行），风险比收益大 ✗
+ *      改成 `streamChatRaw` 再用 `yield*` 委托 ⇒ 只加 10 行，语义完全一样 ✓
+ *   ⚠️ `yield*` + `finally`：调用方 `break` / 提前 `return` 时 JS 会给 generator
+ *      发 `return()` ⇒ `finally` 照样执行 ⇒ 计数不会泄漏 ✓
+ *   ⚠️ 这里的计数包含**所有**模型调用（主聊天 / 说话判断 / 识图 / 润色 / 总结）——
+ *      重启前要等的就是"全都停了"，所以这样最准 ✓ */
 export async function* streamChat(messages, outerSignal, opts = {}) {
+  ACTIVE_CALLS++;
+  try {
+    yield* streamChatRaw(messages, outerSignal, opts);
+  } finally {
+    ACTIVE_CALLS--;
+  }
+}
+
+async function* streamChatRaw(messages, outerSignal, opts = {}) {
   // ⚠️ 2026-11-18：`opts.noLite` 往下透传 —— 空间摘要 / 日常润色那种长活要传 true ✓
   const llm = llmCfg({ noLite: !!opts?.noLite });
 
@@ -1841,10 +1929,31 @@ export async function phrase(p = {}) {
   //    归属核对、日常事件润色、字数统计……全走它）⇒ **一律走云端** ✓
   //    实测：本地 0.5B 当主模型后，它把这些判得乱七八糟（把问意见判成派活、JSON 也写坏）✗
   const llm = llmCfg({ noLite: true });
+  /* ⚠️ 2026-11-27 加一行诊断（用户问「为什么 life 那条随机事件根本没发出去」）——
+   *   查账本时发现 `phrase` 类请求的 model 从 22:5x 的 `deepseek-flash` 变成了 23:00 之后的
+   *   `qwen3.5-4b`（本地），可 `phrase` 明明传了 `noLite: true`（应该跳过本地那家）。
+   *   ⚠️ 保留 info 级：这条能一眼看出"有没有掉到本地"，值得一直留着 ✓ */
+  log.info(`[phrase] 走 ${llm._provider ?? '?'} / ${llm.model ?? '?'}（baseURL=${String(llm.baseURL ?? '').slice(0, 40)}）`);
   const sys = String(p.system ?? '').trim();
   const user = String(p.user ?? '').trim();
   if (!sys || !user) return '';
-  const maxTokens = Math.max(60, Math.min(900, Number(p.maxTokens) || 220));
+  /* ⚠️⚠️⚠️ 2026-11-27 修（真 bug：`life` 的「润色没出文本」→ 消息根本不发 → 每 5 分钟重试 →
+   *   把那唯一的 KV 槽占满 → 主聊天 `cached=0`）——
+   *
+   *   根因链：
+   *     ① 用户的 `config.llm.autoFallback === false`（界面上的开关，**不许动**）
+   *        ⇒ `providerChain()` 直接 `return out.slice(0, 1)` ⇒ **链里只剩本地那一座**
+   *     ② `phrase` 传的 `noLite: true` 因此**找不到非极简的家** ⇒ `findIndex` = -1 ⇒ 原地不动
+   *        ⇒ `phrase` 掉到本地 4B（日志实证：`[phrase] 走 本地 4B（中文）`）
+   *     ③ 而本地启动参数是 `--reasoning-budget 300` ⇒ **思考最多吃 300 token**，
+   *        可 `phrase` 的 `maxTokens` 常常只有 200~260 ⇒ **额度被思考吃光、正文一个字没有**
+   *        ⇒ 返回空串 ⇒ 调用方以为"模型/网络失败" ✗✗
+   *
+   *   ⇒ 落本地时把额度**抬到「思考预算 + 原文要求」**：300 + 对方要的（上限 900）。
+   *     ⚠️ 别在云端上抬 —— 云端有自己的 8000，抬了只会多花钱。
+   *     ⚠️ 这才是"为什么 life 不发消息"的直接原因，跟 max_tokens 4000（云端那条）不是一回事。 */
+  const askTok = Math.max(60, Math.min(900, Number(p.maxTokens) || 220));
+  const maxTokens = llm._lite === true ? Math.min(900, Math.max(600, askTok + 300)) : askTok;
   const timeoutMs = Math.max(3000, Number(p.timeoutMs) || Number(llm.phraseTimeoutMs) || 15000);
 
   /* ⚠️ 2026-11-14 脱敏（非流式入口）：润色/说话判断/抽取都走这里，

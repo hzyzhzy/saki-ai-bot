@@ -148,13 +148,41 @@ export function sessionKey(event) {
  * @param {string} key
  * @param {{rounds?:number}} [opts] 要几轮（不给 = `trigger.historyRounds`；剧情时传 `questHistoryRounds()`）
  */
-export function getHistory(key, { rounds } = {}) {
+export function getHistory(key, { rounds, maxChars } = {}) {
   ensureLoaded();
   const list = store.get(key) ?? [];
   const r = Number(rounds) > 0 ? Number(rounds) : Number(config.trigger?.historyRounds) || 0;
   const limit = Math.max(0, r) * 2;
-  if (limit <= 0) return [];
-  return limit >= list.length ? list : list.slice(-limit);
+  const MAXC = Math.max(0, Number(maxChars ?? config.trigger?.historyMaxChars) || 0);
+  /* ⚠️⚠️⚠️ 2026-11-27 改（用户：「**删掉条数限制，只留字数限制**」）——
+   *   `historyRounds` 现在只是"**存多少**"的容量参考（`remember()` 里用它），
+   *   不再当"取多少"的闸：
+   *     · 配了 `historyMaxChars` ⇒ 轮数写 0 也照样取（按字数削）
+   *     · 两个都没配 ⇒ 老行为（轮数 0 = 不给）
+   *   ⚠️ 以前 `limit <= 0` 直接 `return []` ⇒ 那也是一种条数闸，现在不许它拦字数 ✓ */
+  if (limit <= 0 && !MAXC) return [];
+  let out = limit > 0 ? (limit >= list.length ? list.slice() : list.slice(-limit)) : list.slice();
+  /* ⚠️⚠️⚠️ 2026-11-27 加**字数上限**（用户：「把全量聊天上下文限制也改成等量字数限制吧，
+   *   **消息限制太机械了**」）——
+   *
+   *   原来全量这边只按「轮数 × 2」取条数 ⇒ 真人聊天长短差很多：
+   *   短句时 60 条才 1 千多字（窗口浪费），长句时 60 条能有 8 千字（把 ctx 顶爆）✗
+   *
+   *   ⇒ 取完条数后再按**总字数**从新往旧削，上限走 `config.trigger.historyMaxChars`
+   *      （不配 = 只按条数，老行为不变）。
+   *   ⚠️ 从**最新那条往回**累加 ⇒ 保证"最近的话一定在" ✓ */
+  if (MAXC) {
+    let sum = 0;
+    let cut = out.length;
+    for (let i = out.length - 1; i >= 0; i--) {
+      const len = String(out[i]?.content ?? '').length + 6; // +6 ≈ 角色标记的粗估
+      if (sum + len > MAXC) break;
+      sum += len;
+      cut = i;
+    }
+    out = out.slice(cut);
+  }
+  return out;
 }
 
 export function remember(key, userText, assistantText) {

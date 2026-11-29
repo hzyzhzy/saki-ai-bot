@@ -49,7 +49,8 @@ import * as persona from './persona.js';
 // ⚠️ 2026-10-04：套话句式（「谁也没喊谁」）的二次改写 —— 见 `src/rewrite.js` 顶部
 import { naturalize } from './rewrite.js';
 // ⚠️ 2026-10-11 加：生日那一段要**看群里最近说过什么**（跨机器去重靠群消息，见下）
-import * as recent from './recent.js';
+import * as recent from './recent.js'
+import * as sleepMode from './sleep.js';
 
 // ⚠️ 2026-09-21：事件库是**角色专属**的（换个角色"今天遇到什么事"完全不同），
 //    所以跟着人设包走（`personas/<id>/life-events.md`）。
@@ -223,7 +224,11 @@ export async function preview(now = Date.now(), groupId = '') {
   // ⚠️ 2026-11-13：预览也要**走走向**（`pickBranch`）。
   //    原来这里只 `pickFrom` ⇒ 预览看到的是"事情"（傍晚的班 / 排练），
   //    而真发出去的是"事情 + 某一档走向"，两者对不上，界面上看着像两套东西。
-  const tpl = pickBranch(pickFrom(pool, Math.random), Math.random);
+  /* ⚠️ 2026-11-30：**没睡好就更容易出事** —— 只在「早上」时段给偏置（起床/赶车这些
+   *   跟睡眠直接相关），其余时段不掺和 ✓ */
+  const bias = slot.name === '早上' ? sleepMode.branchBias() : null
+  if (bias) log.info(`[日常] 今天没睡好 ⇒ 早上这条事偏向坏走向（${JSON.stringify(bias)}）`)
+  const tpl = pickBranch(pickFrom(pool, Math.random), Math.random, bias);
   let text = '';
   try {
     text = await compose({ template: tpl, slot: slot.name, off, holidayEvents, groupId: gid });
@@ -379,7 +384,7 @@ const TIER_W = { 大凶: 2, 凶: 24, 平: 55, 吉: 18, 大吉: 1 };
  *    起床没有"大凶"就不会被抽到大凶。缺的档位不参与归一化。
  * ⚠️ 没有分支的事情原样返回（老条目一条都不用改，行为跟以前一模一样）。
  */
-export function pickBranch(tpl, rng) {
+export function pickBranch(tpl, rng, bias = null) {
   const branches = Array.isArray(tpl?.branches) ? tpl.branches : [];
   if (!branches.length) return tpl;
   // ⚠️ 同一档位**可以有多条**（"吉"有两句话可选）—— 必须**先按档抽、再在档内挑**。
@@ -390,11 +395,14 @@ export function pickBranch(tpl, rng) {
     byTier.get(b.tier).push(b);
   }
   const tiers = [...byTier.keys()];
-  const total = tiers.reduce((n, k) => n + (TIER_W[k] || 1), 0);
+  /* ⚠️ `bias` 是**档位倍率**（`{凶:2.5, 大凶:1.5}`）—— 没睡好的时候让坏事更容易发生。
+   *   ⚠️ 缺省 null ⇒ 权重一个都不动，行为和以前完全一样 ✓ */
+  const wOf = (k) => (TIER_W[k] || 1) * (bias && Number(bias[k]) > 0 ? Number(bias[k]) : 1)
+  const total = tiers.reduce((n, k) => n + wOf(k), 0);
   let r = rng() * total;
   let chosen = tiers[tiers.length - 1];
   for (const k of tiers) {
-    r -= TIER_W[k] || 1;
+    r -= wOf(k);
     if (r <= 0) {
       chosen = k;
       break;

@@ -260,7 +260,29 @@ function spend(userId, amount, gid) {
  */
 export function get(userId, groupId = '') {
   const id = String(userId);
-  const e = bucket(groupId)?.users.get(id) ?? legacy.users.get(id);
+  const g = String(groupId ?? '').trim();
+  /* ⚠️⚠️⚠️ 2026-11-27 加（用户：「**私聊不应该单独设一个好感度，
+   *   应该直接沿用群聊里最高的一个好感度**」）——
+   *
+   *   原来私聊时 `groupId` 是空串 ⇒ `bucket('')` 拿到一个**独立的空桶**
+   *   （或落到 legacy）⇒ 同一个人**私聊看到的分和群里看到的不是同一个数** ✗
+   *
+   *   ⇒ 空群号时**扫所有群，取他最高的那一份** —— 一个人只有一个分数，
+   *      私聊就用他在任何一个群里攒到的最高值 ✓
+   *   ⚠️ 只是**读**的时候合并，写（`adjust`）仍然按群各记各的，别改那边的语义 ✗ */
+  if (!g) {
+    let best = null;
+    try {
+      for (const b of groups.values()) {
+        const e = b?.users?.get(id);
+        if (e && Number.isFinite(e.v) && (best === null || e.v > best)) best = e.v;
+      }
+    } catch {}
+    if (best !== null) return best;
+    const le = legacy.users.get(id);
+    return le ? le.v : DEFAULT_AFFINITY;
+  }
+  const e = bucket(g)?.users.get(id) ?? legacy.users.get(id);
   return e ? e.v : DEFAULT_AFFINITY;
 }
 
