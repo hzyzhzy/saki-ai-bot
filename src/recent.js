@@ -695,7 +695,19 @@ function humanWhen(t, now = Date.now()) {
     return y.getTime();
   };
   const days = Math.round((dayStart(now) - dayStart(t)) / 86400000);
-  const dayTag = days <= 0 ? '' : days === 1 ? '昨天 ' : days === 2 ? '前天 ' : `${days} 天前 `;
+  /* ALREADY_PATCHED_DAY_TAG — 2026-12-01 改：跨天给**具体日期**，不再给「N 天前」
+   *   现场：她在思考链里算出了「今天是 12-01，那个『11月29号』对不上」，
+   *   但因为记录里只有「3 天前」，她没法把「后天」换算成日期，最后照旧答了 ✗
+   *   ⇒ 昨天/前天保留（短、无歧义），更早的给 `11/29` 这种具体日期。
+   *   ⚠️ 字数不变：`3 天前 ` 是 6 字，`11/29 ` 也是 6 字 ✓ */
+  const dayTag =
+    days <= 0
+      ? ''
+      : days === 1
+        ? '昨天 '
+        : days === 2
+          ? '前天 '
+          : `${d.getMonth() + 1}/${d.getDate()} `;
   /* ⚠️⚠️ 2026-11-27 改（用户：「不可能QQ消息平均字数会到100字每条」）——
    *   原来每条前缀是 `昵称(QQ号)（12:56（10 分钟前））`，光前缀就 30+ 字，
    *   而正文常常只有十来个字 ⇒ 50 条能塞 2648 字，**实际内容只有六七百字** ✗
@@ -923,8 +935,21 @@ export function contextText(groupId, excludeText = '', excludeIds = [], opts = {
    *   ⚠️ 调用方明确给了 `opts.limit`（说话判定那条路只要几百字的气味）⇒ 仍走老的滑窗，
    *      它不在乎缓存，而且桶可能比 limit 大得多 ✗
    */
+  /* ⚠️⚠️ 2026-12-02 加（用户：「那就用对齐啊，直接满 30 条再删掉前面 20 条」）——
+   *   **按条数的批量滑窗**（比"每来一条挪一格"稳定得多）：
+   *     · 没满 `capItems`（30）⇒ 全都给 —— 新消息只追加在末尾 ⇒ 前面的前缀逐字不动 ⇒ 缓存命中 ✓
+   *     · 满了 ⇒ **一次性**砍到最近 `keepItems`（10）条 ⇒ 一次 miss，之后二十来轮又都命中 ✓
+   *   平均命中率 ≈ 20/21，比逐条滑窗（几乎 0）好得多。
+   *   ⚠️ 只给"明确传了 capItems"的调用方用（现在是说话判断那条路）；
+   *     主聊天不传 ⇒ 照旧走下面的时间桶 + 字数上限，行为不变 ✓ */
+  const capItems = Number(opts.capItems) > 0 ? Math.max(2, Number(opts.capItems)) : 0;
+  const keepItems =
+    Number(opts.keepItems) > 0 ? Math.max(1, Number(opts.keepItems)) : Math.max(1, Math.floor(capItems / 3));
+
   let list;
-  if (Number.isFinite(Number(opts.limit))) {
+  if (capItems) {
+    list = stored.length > capItems ? stored.slice(-keepItems) : stored;
+  } else if (Number.isFinite(Number(opts.limit))) {
     list = stored.slice(-want);
   } else {
     const BUCKET_MS = Math.max(60000, Number(config.context?.bucketMs) || 10 * 60 * 1000);
@@ -1096,7 +1121,17 @@ export function contextText(groupId, excludeText = '', excludeIds = [], opts = {
   const spanMs = now - oldest;
   const head =
     spanMs >= 3600000
-      ? `（⚠️ 下面这些**不是刚刚发生的**：最早一条在 ${humanWhen(oldest, now)}，` +
+      ? /* ALREADY_PATCHED_OLDEST_BUCKET —— 2026-12-03（用户：「最后一次缓存率还是在 80」）——
+         *   实测两轮提示词的**唯一分歧**就是这句里的 `最早一条在 00:03` → `00:05`
+         *   （聊天记录多了一条，`oldest` 跟着变）⇒ 从这里往后**整段全废** ✗
+         *   ⇒ 这一处的时间也按 10 分钟桶取整（`11:03` → `11:00`），同一桶内多轮一字不变 ✓
+         *   ⚠️ 只改这一处（"最早一条"本来只是粗粒度提示，不需要精确到分）；
+         *     别处 `humanWhen` 照旧给精确时间。 */
+        `（⚠️ 下面这些**不是刚刚发生的**：最早一条在 ${(() => {
+          const dd = new Date(oldest);
+          const mmb = String(Math.floor(dd.getMinutes() / 10) * 10).padStart(2, '0');
+          return humanWhen(oldest, now).replace(/\d{2}$/, mmb);
+        })()}，` +
         `离现在 **${Math.round(spanMs / 3600000)} 小时**。**按每条括号里的时间理解**，` +
         '别把它们当成刚说的事；他问"多久 / 多长时间"时，直接用括号里那个相对时间回答。）\n'
       : '';
@@ -1185,7 +1220,17 @@ export function contextText(groupId, excludeText = '', excludeIds = [], opts = {
    *   出来」，她回「诺斯那几张我这边也没刷出来」，纯复述，连带「几张」都是编的）✗
    *   ⇒ 改成"**权重最高**"，而不是"只管它" ✓ */
   if (lines.length) lines[lines.length - 1] += '　←（最近这句，权重最高；前面几句可能跟它是同一件事）';
-  return roleNote + peerNote + botNote + head + lines.join('\n');
+  /* ⚠️⚠️⚠️ 2026-12-07 加 dayNote（用户：「还是有很多地方完全没有时间提示，
+   *   老是把以前的事当作今天发生的」）——
+   *   每条括号里**本来就有时间**（humanWhen 给了「昨天 23:40」「前天」「11/29」），
+   *   但从来没交代"拿它来判断是哪天" ⇒
+   *   现场（截图）：12-04 问过的事，12-06 她答成「他今天问的那些问题」✗
+   *   ⇒ 常驻一句判据。⚠️ 这句**不含任何变量**（每轮一字不变）⇒ 不吃缓存 ✓ */
+  const dayNote =
+    '（⚠️ 每条开头括号里的时间就是**他说那句话的时候**：只有「HH:mm」= 今天；' +
+    '带「昨天 / 前天 / 几月几日」的**不是今天** —— 提它们用「那天」「前几天」，' +
+    '🚫 不许说成「今天」「刚才」。）\n';
+  return roleNote + peerNote + botNote + dayNote + head + lines.join('\n');
 }
 
 /**

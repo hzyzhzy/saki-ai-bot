@@ -53,6 +53,18 @@
     filter:blur(26px);opacity:.72}
   .blob.m{opacity:.60;filter:blur(22px)}
   @media (prefers-reduced-motion:reduce){.blob{filter:blur(24px)}}
+  /* ── 本地模型在跑时：关掉最贵的动效（2026-12-09 用户：「如果本地模型启动时，关闭太贵的动效」）──
+     ⚠️ 为什么必须关：`.blob` 带 26px 高斯模糊 + 常驻 rAF 每帧 translate3d
+        ⇒ **每帧重做一次全屏模糊**；卡片/导航又用 backdrop-filter:blur(24px) 再糊一遍。
+        2026-12-09 实测：浏览器开着本页 ⇒ 引擎 window warm-up 301ms → 442ms、decode 42 → 25~33。
+     ⚠️ 只降级、不删设计：模型一停 `lm-run` 就摘掉，动效原样回来 ✓
+     ⚠️ bgfx 隐藏后 backdrop-filter 后面是纯色，模糊它没有任何视觉意义 ⇒ 可以整个摘掉 */
+  body.lm-run .bgfx{display:none}
+  body.lm-run header,
+  body.lm-run nav,
+  body.lm-run .card,
+  body.lm-run .navsec{backdrop-filter:none;-webkit-backdrop-filter:none}
+
   header{background:linear-gradient(180deg,rgba(255,255,255,.56),rgba(255,255,255,.28));
     backdrop-filter:blur(24px) saturate(2.3) brightness(1.06);
     -webkit-backdrop-filter:blur(24px) saturate(2.3) brightness(1.06);
@@ -1822,12 +1834,18 @@ body.dark .mch-card{background:var(--card)}
     <!-- ⚠️⚠️ 2026-11-20 加（用户：「**在模型页面加一个本地模型管理的卡片，要能实时看到本地模型的
          所有状态和开关**」+「**还有本地模型占用本地资源的所有参数**」+「**要开机自启**」） -->
     <div class="card">
-      <h2>本地模型（llama-server）
+      <h2>本地模型（Qwen4-35B · Strata）
         <span class="msg" id="lm-state" style="font-weight:700;margin-left:8px"></span>
       </h2>
       <p class="hint">
-        本机跑的 GGUF 模型。开机自启由 <code>start-all.ps1</code> 负责（先起它再起机器人）✓
-        <br>⚠️ 参数**都写在 <code>tools/local-model.mjs</code> 的 <code>CONFIG</code> 里**，改完点「重启」才生效。
+        Qwen4-35B-A3B（35B 总参 / 约 3B 激活）跑在 Strata 引擎上：8 GB 显存装不下 10240 个专家，
+        热点专家进显存、其余在 32 GB 内存里。<b>IQ4_XS + MTP 实测 decode 46~48 tok/s、prefill 4K 908 / 16K 992 tok/s、64K 上下文</b>。
+        <br>⚠️ 投机（MTP）是这速度的一半来源：关掉它 decode 会掉回 36 左右。
+        ⚠️ 三个必须项：<code>--pool-affinity p-cores</code>（否则用上 E 核，CPU 池慢 20 倍）、
+        <b>不要加 <code>--kv-resident</code></b>（会把 KV 钉在 pinned RAM、吃光内存带宽，decode 掉一半）、
+        MTP 必须通过 profile 的 <code>qwen4_mtp</code> 键配置（写进 args 会被删掉）。
+        <br>⚠️ 参数写在这一个档位 JSON 里（<code>strata-qwen4-iq3-long.json</code>），改完点「重启」才生效。
+        <br>⚠️ 冷启动要 40~90 秒（重读 15.6 GB 权重 + 把专家钉进内存），起来后头两次请求偏慢是正常的。
       </p>
 
       <div id="lm-body" style="margin:10px 0"></div>
@@ -1836,6 +1854,8 @@ body.dark .mch-card{background:var(--card)}
         <button class="act" onclick="lmAct('start')">启动</button>
         <button class="ghost" onclick="lmAct('restart')">重启</button>
         <button class="ghost" style="color:#f85149" onclick="lmAct('stop')">停止</button>
+        <button class="ghost" onclick="lmSetProfile('iq3', true)">切 IQ3 档（64K）</button>
+        <span class="hint" style="opacity:.55">fast / long = IQ4_XS 旧档，trunk 已删 ⇒ 现在跑不起来，只作回退参考</span>
         <span class="hint" id="lm-msg" style="margin-left:6px"></span>
         <label class="hint" style="margin-left:auto;display:flex;align-items:center;gap:5px;cursor:pointer">
           <input type="checkbox" id="lm-auto" onchange="lmAutoToggle()" style="width:auto"> 自动刷新（2 秒）
@@ -2270,8 +2290,9 @@ body.dark .mch-card{background:var(--card)}
         <b>历史消息 + 动态段</b>（群聊记录 / 状态 / 时间 / 识图 / 转发 / 记忆…）、
         <b>输出预留</b>（maxTokens），不是只算静态字数。
         <br>鼠标停在某一层上看明细（含该类的文件级明细）。
-        <br>⚠️ 两套上限都是<b>现读的</b>：本地取 llama-server 的 <code>n_ctx</code>（当前 <code>-c</code> 开的值，
-        旁边另标模型原生长度）；全量取云端 <code>/v1/models</code> 里的 <code>context_window</code> ——
+        <br>⚠️ 两套上限都是<b>现读的</b>：本地取 Strata 档位 JSON 的 <code>--max-context</code>
+        （快档 65536 / 长档 131072；模型没跑时按配置显示真上限，旁边另标模型原生长度）；
+        全量取云端 <code>/v1/models</code> 里的 <code>context_window</code> ——
         那家没给就显示「未提供」，不猜。
       </p>
       <!-- ⚠️ 2026-11-27 加：把「这次算的是哪个号」写在面板上 ——
@@ -3861,7 +3882,18 @@ let STATE = null;
   addEventListener('saki-theme', askGlare);
   askGlare();   // 先按初始位置算一次（鼠标还没动过时也不至于完全没有高光）
 
+  /* 本地模型在跑 ⇒ 背景暂停（2026-12-09）
+   * ⚠️ 声明必须在这里（tick 之前）：tick 是立刻执行的 IIFE，声明在下面会踩 TDZ ✗
+   * ⚠️ 用 window.__lmRunSet 暴露出去，因为这段在 IIFE 内部、外面取不到 */
+  let LM_RUN = false;
+  window.__lmRunSet = (v) => {
+    v = !!v;
+    if (v === LM_RUN) return;
+    LM_RUN = v;
+    document.body.classList.toggle('lm-run', v);
+  };
   (function tick() {
+    if (LM_RUN) { requestAnimationFrame(tick); return; }
     mx += (tx - mx) * 0.16;   // 鼠标油滴带点延迟跟随：直接跟手像光标，加惯性才像液体
     my += (ty - my) * 0.16;
     if (--shuffleTimer <= 0) reshuffle();
@@ -5038,6 +5070,8 @@ async function loadMachines() {
   if (!body) return;
   if (msg) msg.textContent = '加载中…';
   try {
+    /* ⚠️ 不用自己带号 —— 前端所有 /api/* 都自动带 x-saki-account，
+     *   后端会把别的号的请求转发到那个号的端口，那边用 stateDir() 读它自己的 state ✓ */
     const r = await fetch('/api/machines');
     const j = await r.json();
     if (j.error) throw new Error(j.error);
@@ -7186,6 +7220,25 @@ function lmRow(k, v, tip) {
     '</div></div>';
 }
 
+/* ── 本地模型在跑时降级 WebUI 动效（2026-12-09 用户：「如果本地模型启动时，关闭太贵的动效」）──
+ * 接口 GET /api/local-model 的 `ok` = 服务在听（模型在跑）。
+ * ⚠️ 它内部会真推理 24 token，但**后端有 30 秒缓存** ⇒ 20 秒轮询不会一直打断推理 ✓
+ * ⚠️ 只在状态翻转时动 DOM，避免每轮都写 class */
+let __lmRunSeen = null;
+async function lmRunWatch() {
+  try {
+    const r = await fetch('/api/local-model', { cache: 'no-store' });
+    const j = await r.json();
+    const running = !!j.ok;
+    if (running !== __lmRunSeen) {
+      __lmRunSeen = running;
+      if (window.__lmRunSet) window.__lmRunSet(running);
+    }
+  } catch {}
+}
+lmRunWatch();
+setInterval(lmRunWatch, 20000);
+
 async function lmLoad() {
   const box = $('lm-body');
   const st = $('lm-state');
@@ -7195,6 +7248,11 @@ async function lmLoad() {
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || '取不到状态');
     const c = j.config || {};
+    /* ⚠️ 2026-12-09：`pi`（档位信息）必须定义在**这里**（函数级），
+     *   不能放在下面 `if (listening) {…}` 块里 —— 后面「上下文 / KV 量化 / 显存预留」
+     *   三行在块外也要用它，放块里就是 `ReferenceError: pi is not defined` ✗
+     *   （真踩过：卡片直接显示「取状态失败：pi is not defined」） */
+    const pi = j.profileInfo || {};
     const on = !!j.ok && j.ok !== false && j.pids && j.pids.length >= 0 && j.port;
     const alive = !!j.models && j.models.length >= 0 && j.ok;
     if (st) {
@@ -7228,37 +7286,52 @@ async function lmLoad() {
      *   速度 = `probe()` 真跑 24 token 测出来的 `predicted_per_second`（后端 30 秒缓存一次）
      *   GPU 占比 = 解析 llama-server 日志的 `offloaded X/Y layers to GPU` ✓ */
     if (listening) {
+      /* ⚠️ 2026-12-09 实测（IQ4_XS + 真 MTP，600 token，64K）：正常 46~48 tok/s，噪底 ±3；
+       *   ⚠️ 卡片上这个数字来自 probe()，必须 ≥320 token 才有意义（24 token 只有 24~30）✓
+       *   ⚠️ 掉到 36 左右 ⇒ 投机没生效（查 profile 的 qwen4_mtp 键、mtp-rt 里的 dense.bin）✓
+       *   ⚠️ 掉到 20 左右 ⇒ 有人加回了 --kv-resident，或 --pool-affinity 没设 p-cores ✓ */
       const tps = Number(j.tps) || 0;
-      const tpsColor = tps >= 30 ? 'var(--ok)' : tps >= 12 ? '#ffa500' : '#f85149';
+      const tpsColor = tps >= 38 ? 'var(--ok)' : tps >= 30 ? '#ffa500' : '#f85149';
       html += lmRow(
         '生成速度',
         '<b style="color:' + tpsColor + ';font-size:14px">' + tps.toFixed(1) + ' tok/s</b>' +
           '<span class="hint">（探活实测，30 秒更新一次）</span>' +
-          (tps > 0 && tps < 12 ? '<div class="hint" style="color:#ffa500">⚠️ 低于 12 tok/s 通常是笔记本在「节能/办公模式」：GPU 被限到 ~25W（满血 115W），一条回复要等十几秒</div>' : ''),
+          (tps > 0 && tps < 32 ? '<div class="hint" style="color:#ffa500">⚠️ 正常是 46~48（干净环境）；低于 32 先看是不是浏览器/壁纸在抢显卡，再查投机是否生效（qwen4_mtp 键 / dense.bin）</div>' : ''),
       );
+      /* ⚠️ 2026-12-09（用户：「再加一个 prefill 数据放在 decode 速度下面」）——
+       *   ⚠️ 不能拿探活那 44 token 的 prefill 速度（只有 50~76 tok/s，会让人以为引擎很慢）；
+       *     这里用后端从引擎日志里抠出来的 `realPrefill` —— **prompt 最大那条**，
+       *     实测 16,358 token = 936 tok/s、4,064 token = 900 tok/s ✓ */
+      const rp = j.realPrefill;
       html += lmRow(
-        'prefill',
-        '<b>' + (Number(j.prefillMs) || 0) + ' ms</b>' +
-          '<span class="hint">（' + (Number(j.prefillMs) < 3000 ? '提示词缓存命中 ✓' : '没命中，首次或前缀变了') + '）</span>',
+        '预填充 prefill',
+        rp && rp.tps
+          ? '<b>' + rp.tps.toFixed(0) + ' tok/s</b>' +
+            /* ⚠️ 2026-12-09 修（用户：「这个计算方式不对吧」）——
+             *   原来写「N token 的提示词，M 秒」，N 用的是**提示词总数**，可其中大部分是从缓存
+             *   直接复用的、一点时间都不花。于是 51729 ÷ 66.7 会算出 775，而引擎报的是 73
+             *   （4887 个**新读**的 ÷ 66.7）—— 两个数差十倍，看着像算错了 ✗
+             *   现在把分母说清楚：只写新读的那部分，算术就自洽了 ✓ */
+            '<span class="hint">（最近一次新读 ' + Number(rp.readN || rp.promptN).toLocaleString() +
+            ' token 用了 ' + (rp.ms / 1000).toFixed(1) + ' 秒' +
+            (rp.reused > 0
+              ? '；另 ' + Number(rp.reused).toLocaleString() + ' 个从缓存复用、不耗时'
+              : '') +
+            '）</span>'
+          : '<span class="hint">还没有大提示词的记录（聊一句就会出来）</span>',
       );
-      const gl = j.gpuLayers;
-      if (gl) {
-        const p = gl.percent;
-        const pc = p >= 99 ? 'var(--ok)' : p >= 50 ? '#ffa500' : '#f85149';
-        const bar =
-          '<div style="height:6px;border-radius:3px;background:rgba(255,255,255,.1);overflow:hidden;margin-top:4px">' +
-          '<div style="height:100%;width:' + p + '%;background:' + pc + '"></div></div>';
-        html += lmRow('GPU 层数', '<b style="color:' + pc + '">' + p + '%</b>（' + gl.offloaded + '/' + gl.total + ' 层）' + bar +
-          (p < 99 ? '<div class="hint" style="color:#ffa500">⚠️ 没全上 GPU，剩下的在 CPU 跑 ⇒ 慢</div>' : ''));
-      } else {
-        html += lmRow(
-          'GPU 层数',
-          '<b>' + (c.ngl >= 99 ? '请求全卸载（-ngl ' + c.ngl + '）' : '-ngl ' + c.ngl) + '</b>' +
-            '<span class="hint">读不到日志里的 offload 报告（不影响使用）</span>',
-        );
-      }
+      /* ⚠️ 2026-12-09：Strata 没有"卸载层数"这个概念（权重 mmap + 专家分档），
+       *   这里换成**档位**：iq3 = 64K 上下文 / 39.4~43.0 tok/s（IQ3_XXS + MTP）✓ */
+      const prof = j.profile || '(未知)';
+      const profList = Array.isArray(j.profiles) ? j.profiles : [];
+      html += lmRow(
+        '档位',
+        '<b style="color:var(--ok)">' + esc(String(prof)) + '</b>' +
+          (profList.length ? '<span class="hint">（可选 ' + esc(profList.join(' / ')) + '）</span>' : '') +
+          '<div class="hint">iq4 = 64K 上下文 · 46~48 tok/s（IQ4_XS + MTP）。切换要重启，约 40~90 秒（要重读 16.3 GB 专家）</div>',
+      );
     }
-    html += lmRow('模型', esc(j.modelName) + '　<b>' + j.modelGB + ' GB</b>');
+    html += lmRow('模型', esc(j.modelName || '?') + (j.modelGB ? '　<b>' + j.modelGB + ' GB</b>' : ''));
     html += lmRow('对外名字', '<code>' + esc(j.alias) + '</code>' + (j.models?.length ? '　模型列表：' + esc(j.models.join(', ')) : ''));
     if (j.startedAt) html += lmRow('启动时间', esc(String(j.startedAt).replace(/^\/Date\((\d+)\)\/$/, (m, t) => new Date(Number(t)).toLocaleString('zh-CN', { hour12: false }))));
     if (g) {
@@ -7267,12 +7340,15 @@ async function lmLoad() {
         '<div style="height:100%;width:' + pct + '%;background:' + (pct > 92 ? '#f85149' : pct > 78 ? '#ffa500' : 'var(--ok)') + '"></div></div>';
       html += lmRow('显存', '<b>' + g.used + ' / ' + g.total + ' MiB</b>（空闲 ' + g.free + '）' + bar);
     }
-    html += lmRow('上下文 <code>-c</code>', '<b>' + c.ctx + '</b> token　' + (c.ctx >= 60000 ? '<span class="hint">≈ 9 万字提示词</span>' : ''));
-    html += lmRow('GPU 层 <code>-ngl</code>', '<b>' + c.ngl + '</b>' + (c.ngl >= 99 ? '（全部卸载到显卡）' : '（部分在 CPU，会慢）'));
-    html += lmRow('KV 量化', '<code>' + esc(c.kvType) + '</code>　<span class="hint">省显存；q8 更准但装不下 64k</span>');
-    html += lmRow('线程 <code>-t</code>', String(c.threads));
-    html += lmRow('思考预算', '<b>' + c.reasoningBudget + '</b> token　<span class="hint">想 6 秒左右，剩下留给正文</span>');
-    html += lmRow('并发 slot', String(c.parallel));
+    /* ⚠️ 2026-12-09 删掉了一行「上下文 -c」：
+     *   `-c` 是 llama-server 的参数，Strata 没有它 ⇒ `c.ctx` 永远是 undefined，
+     *   界面上就显示成「undefined token」。下面那行 `--max-context` 读的是 profileInfo.ctx
+     *   （真正生效的那个值），已经把同一件事说清楚了，这行是重复的 ✓ */
+    /* ⚠️ 2026-12-09：这四行原先是 llama-server 专属（`-ngl` / `-t` / 思考预算 / slot）——
+     *   Strata 全由档位 JSON 决定，界面上换成真正有意义的两个数：上下文上限 + KV 量化 ✓ */
+    html += lmRow('上下文 <code>--max-context</code>', '<b>' + (pi.ctx || c.ctx || '?') + '</b> token' + (Number(pi.ctx || 0) >= 65536 ? '　<span class="hint">≈ 10 万字提示词</span>' : ''));
+    html += lmRow('KV 量化', '<code>' + esc(String(pi.kv || c.kvType || '?')) + '</code>　<span class="hint">k8v4 省显存、int8 更快（快档用它换 20% 速度）</span>');
+    if (pi.reserve) html += lmRow('显存预留', '<b>' + esc(String(pi.reserve)) + ' MiB</b>　<span class="hint">太小会让 Windows 把显存分页到内存 ⇒ 引擎判定卡死自杀</span>');
     if (j.active) {
       html += lmRow('这个号在用', esc(j.active.name || '-') + ' / ' + esc(j.active.model || '-') +
         (j.liteOn ? '　<b style="color:var(--ok)">极简模式</b>' : ''));
@@ -7289,7 +7365,7 @@ async function lmLoad() {
 async function lmAct(action) {
   const msg = $('lm-msg');
   const label = { start: '启动', stop: '停止', restart: '重启' }[action] || action;
-  if (msg) { msg.textContent = label + '中…（最多等 2 分钟）'; msg.style.color = ''; }
+  if (msg) { msg.textContent = label + '中…（启动最多等 3 分钟，要重读 15.6 GB 权重）'; msg.style.color = ''; }
   try {
     const r = await api('/api/local-model', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -7299,6 +7375,24 @@ async function lmAct(action) {
     if (msg) { msg.textContent = label + ' 完成 ✓'; msg.style.color = 'var(--ok)'; }
   } catch (e) {
     if (msg) { msg.textContent = label + ' 失败：' + e.message; msg.style.color = '#f85149'; }
+  }
+  lmLoad();
+}
+
+/** ⚠️ 2026-12-09：切档位（fast=64K / long=128K）。切完必须重启才生效 —— 后端会一并重启 */
+async function lmSetProfile(profile, doRestart) {
+  const msg = $('lm-msg');
+  const name = profile === 'iq3' ? 'IQ3 档 64K' : profile === 'long' ? '长档 128K（IQ4，已失效）' : '快档 64K（IQ4，已失效）';
+  if (msg) { msg.textContent = '切到' + name + (doRestart ? '并重启中…（最多 3 分钟）' : '…'); msg.style.color = ''; }
+  try {
+    const r = await api('/api/local-model', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: doRestart ? 'set-profile-restart' : 'set-profile', profile }),
+    });
+    if (!r?.ok) throw new Error(r?.error || '失败');
+    if (msg) { msg.textContent = '已切到' + name + ' ✓'; msg.style.color = 'var(--ok)'; }
+  } catch (e) {
+    if (msg) { msg.textContent = '切换失败：' + e.message; msg.style.color = '#f85149'; }
   }
   lmLoad();
 }

@@ -176,22 +176,61 @@ export function reload() {
     if (!existsSync(STATE_FILE)) return;
     const j = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
     const st = String(j?.status ?? 'none');
+    /* ⚠️ 2026-12-03：`skipped`（这一顿没吃上）必须留在白名单里 ——
+     *    不加的话重启一次就降级成 `none`，"很饿 + 原因"整套提示词当场失效 ✗ */
     state = {
-      status: ['eating', 'done'].includes(st) ? st : 'none',
+      status: ['eating', 'done', 'skipped'].includes(st) ? st : 'none',
       at: Number(j?.at ?? 0) || 0,
       until: Number(j?.until ?? 0) || 0,
       what: String(j?.what ?? ''),
       source: String(j?.source ?? ''),
+      reason: String(j?.reason ?? ''),
+    };
+    /* 还原一顿：⚠️ `skipped` 那顿的 `what` 是**空串**（本来就没吃），
+     * 所以不能再用 `x.what` 当"有没有这一顿"的判据 —— 否则重启后"没吃上"整条就丢了 ✗ */
+    const 还原 = (x) => {
+      if (!x || typeof x !== 'object') return null;
+      const at = Number(x.at) || 0;
+      if (x.skipped) return { what: '', at, skipped: true, reason: String(x.reason ?? '') };
+      return x.what ? { what: String(x.what), at } : null;
     };
     const mj = j?.meals
     if (mj && typeof mj === 'object') {
       meals = {
         date: String(mj.date ?? ''),
-        breakfast: mj.breakfast && mj.breakfast.what ? { what: String(mj.breakfast.what), at: Number(mj.breakfast.at) || 0 } : null,
-        lunch: mj.lunch && mj.lunch.what ? { what: String(mj.lunch.what), at: Number(mj.lunch.at) || 0 } : null,
-        dinner: mj.dinner && mj.dinner.what ? { what: String(mj.dinner.what), at: Number(mj.dinner.at) || 0 } : null,
+        breakfast: 还原(mj.breakfast),
+        lunch: 还原(mj.lunch),
+        dinner: 还原(mj.dinner),
       };
     }
+    /* ALREADY_PATCHED_STATE_ALIGN —— 2026-12-03（用户：「那个吃饭的状态机啊」）——
+     *   现场：`meals.lunch` 是今天 11:03 生成的「便利店半价饭团配自己腌的黄瓜」，
+     *   可**状态卡片顶层还是 12-02 08:53「两个饭团」**（1.1 天前）✗
+     *   真因：顶层 `state` 和 `meals` 是**两套数据** —— `state` 只有"从对话里抽到的那一顿"会写，
+     *   `meals` 是到饭点生成的 ⇒ 生成的那几顿**从来不更新顶层**。
+     *   ⇒ 加载时**对齐一次**：如果 `meals` 里最近一顿比顶层新，就拿它当状态 ✓
+     *   （这样历史数据也能自愈，不用手工改 json） */
+    try {
+      const latest = ['breakfast', 'lunch', 'dinner']
+        .map((k) => meals[k])
+        /* ⚠️ 2026-12-03：判据从 `x.what` 放宽到 `x.what || x.skipped` ——
+         *    "没吃上"的那顿没有 `what`，用老判据会**跳过它**，
+         *    结果对齐到更早一顿"吃过了"，把"正饿着"盖成"吃过饭" ✗ */
+        .filter((x) => x && (x.what || x.skipped) && Number(x.at) > 0)
+        .sort((a, b) => Number(b.at) - Number(a.at))[0];
+      if (latest && Number(latest.at) > Number(state.at)) {
+        state = latest.skipped
+          ? { status: 'skipped', at: Number(latest.at), until: 0, what: '', reason: String(latest.reason ?? ''), source: '生成' }
+          : { status: 'done', at: Number(latest.at), until: 0, what: String(latest.what), source: '生成' };
+        log.info(
+          `[吃饭] 状态机对齐到最近那一顿：${latest.skipped ? `没吃上（${latest.reason || '没记原因'}）` : state.what}（${new Date(state.at).toLocaleString('zh-CN')}）`,
+        );
+        /* ⚠️ 对完**必须落盘** —— WebUI 的状态机页读的是 json 文件，不是这里的内存 ✗ */
+        try {
+          save();
+        } catch {}
+      }
+    } catch {}
   } catch (e) {
     log.debug(`吃饭状态读取失败（当作没吃）：${e.message}`);
     state = { status: 'none', at: 0, until: 0, what: '', source: '' };
@@ -245,7 +284,9 @@ export function note(text, source = '') {
     return true;
   }
   if (isNone) {
-    state = { status: 'none', at: now, until: 0, what, source };
+    /* ⚠️ 保留 `reason`：她说「还没吃，排不上」时 `what` 已经是原因了，
+     *    但如果是先前抽到/事件记的"没吃上"，那条原因不该因为她重申一句就丢掉 ✓ */
+    state = { status: 'none', at: now, until: 0, what, source, reason: state.reason || '' };
     save();
     log.info(`[吃饭] → 没在吃（${source || '群里'}）：${what}`);
     return true;
@@ -296,6 +337,47 @@ function agoText(ms) {
 }
 
 /**
+ * ⚠️ 2026-12-03 用户要求：
+ *   「可以有没吃饭的情况，比如卖完了或者外卖被偷了，但是几率要小，
+ *     随机事件导致的没吃饭也可以记」
+ *   「没吃饭的话应该要强调原因和很饿的提示词，状态机框也应该变黄或者红」
+ *
+ * 所以「没吃成」是一种**真实可达**的状态（`status: 'skipped'`），不是"没记到"：
+ *   · `planMeal()` 每顿**掷一次骰子**，小概率（默认 16%）抽到"没吃上"；
+ *   · 原因从下面这张池子里随机取 —— 都是**具体到一眼能想象**的事，
+ *     🚫 不写「太忙了没顾上」这种空话（她说不出口，群友也听着假）。
+ */
+const SKIP_REASONS = [
+  '下楼去便利店，最后两个饭团刚好被前面的人拿走了，剩下只有关东煮',
+  '点的外卖放门口，出去时已经被人拿走了',
+  '食堂队排到拐弯，看了眼时间就没等',
+  '打工的店里忙到过点，收工时那家已经收摊了',
+  '一忙起来就把饭点错过去了，等想起来店都关了',
+  '这个月想省一点，本来说忍一顿，结果真就饿着了',
+  '买回去打开发现是坏的 / 撒了，也懒得再跑一趟',
+]
+
+/** 没吃成时抽一个原因（测试里可以固定，见 `QQBOT_MEAL_SKIP_REASON`） */
+function 抽原因() {
+  const fixed = String(process.env.QQBOT_MEAL_SKIP_REASON || '').trim()
+  if (fixed) return fixed
+  return SKIP_REASONS[Math.floor(Math.random() * SKIP_REASONS.length)]
+}
+
+/**
+ * 「饿了多久」→ 一句话的分量描述。
+ * ⚠️ 饿要**分层**：刚过饭点说"饿了"很自然，饿了六个小时再说"有点饿"就是嘴硬。
+ */
+function 饿Text(ms) {
+  const min = Math.round(ms / 60000)
+  if (min < 60) return { 时长: `${min} 分钟`, 分量: '肚子已经空了，能听见自己饿的那种响' }
+  const h = min / 60
+  if (h < 2) return { 时长: `${Math.round(h * 10) / 10} 小时`, 分量: '饿得很实在，忍得住但一直在想吃的' }
+  if (h < 4) return { 时长: `${Math.round(h)} 小时`, 分量: '饿得有点狠了，手有点发软' }
+  return { 时长: `${Math.round(h)} 小时`, 分量: '饿到发慌，脑子转得都慢了，说话会没力气' }
+}
+
+/**
  * 给提示词用的一段；没在吃也没吃过 → 返回空串（不占提示词）。
  *
  * ⚠️ 措辞都带**行为指令**，不是只报状态 ——
@@ -304,15 +386,68 @@ function agoText(ms) {
 export function hint(now = Date.now()) {
   if (!enabled()) return '';
   const s = current(now);
-  if (s.status === 'none') return '';
   /* ⚠️ 优先用**模型生成的**"这一顿吃了什么"；没有才退回旧的原话（老数据） */
   const tm = todayMeals(now)
   const 名 = { breakfast: '早饭', lunch: '午饭', dinner: '晚饭' }
-  const 此刻这顿 = (tm[slotNow(now)] && tm[slotNow(now)].what) || ''
+  const 生成的那顿 = (tm[slotNow(now)] && tm[slotNow(now)].what) || ''
+  /* ⚠️ 2026-12-03：`note()` 只写顶层 `state.what`、**不写 `meals`** ⇒
+   *    她说了「我下楼吃碗牛肉面」之后，上面那行拿到的是**空**，
+   *    "吃了什么"从来没进过提示词，有人问她只能现编 ✗
+   *    ⇒ 用她自己的原话兜底，但**只认里面真有食物词**的
+   *      （否则「我吃过了」也会被当成菜名，念出来很怪）。 */
+  const 她原话 = String(s.what || '')
+  const 此刻这顿 = 生成的那顿 || (她原话 && MEAL_OBJ.some((w) => 她原话.includes(w)) ? 她原话 : '')
   const 今天吃过的 = Object.keys(名)
     .filter((k) => tm[k] && tm[k].what)
     .map((k) => `${名[k]}${tm[k].what}`)
     .join('；')
+
+  /* ① 这一顿**没吃成**（抽到了"没吃上"，或者事件里记进来的）—— 2026-12-03
+   *   ⚠️ 这一档必须**说清原因 + 承认饿**：只写"你没吃"她照样能编一个吃了什么，
+   *      而"饿"这个身体感是唯一能把她钉在现场的东西。 */
+  if (s.status === 'skipped') {
+    const 饿 = 饿Text(now - (s.at || now))
+    const 原因 = String(s.reason || '').trim()
+    const 顿 = 名[slotNow(s.at) || ''] || '饭'
+    return [
+      '## 🍚 这一顿你**没吃成**（真实状态，不是忘了记）',
+      '',
+      `你 ${agoText(now - (s.at || now))}本来要去吃${顿}，${原因 || '最后没吃上'}。`,
+      `到现在空了大约 ${饿.时长}，${饿.分量}。`,
+      '',
+      '⚠️ **饿是真的** —— 有人问"吃了吗"，别顺口说"吃了"，也别嘴硬说"不饿"。',
+      '⚠️ **要讲清为什么没吃上**：被问起来会自己把经过说一遍（就是上面那件事），',
+      '  不是一句"没吃上"就带过 —— 人饿着的时候会多念两句，还会拿它当由头扯到别的事上。',
+      ...(今天吃过的
+        ? [`⚠️ 今天到这会儿只吃过：${今天吃过的} —— 别把这几样再说一遍，重点是"这顿空着"。`]
+        : ['⚠️ 今天到现在**一顿正经的都没吃上**。']),
+      '⚠️ 有人喊你一起吃 / 说"我去弄点吃的" → **答应的可能性很高**，',
+      '  但别表现得像饿急了抢 —— 会先犹豫一下、嘴上还要找补半句，比自己主动讨要像她。',
+    ].join('\n')
+  }
+
+  /* ② 没记到吃 —— 原来这里直接返回空串，等于"没吃饭"这件事她完全不知道。
+   *   现在**只在真的像"还没吃"的时候**说（她自己说"不饿 / 不想吃"就尊重她，一个字不加）。 */
+  if (s.status === 'none') {
+    const 现在吃 = slotNow(now)
+    if (!现在吃) return ''
+    if (/不饿|不想吃|没胃口|吃不下/.test(她原话)) return ''
+    if (!今天吃过的) {
+      const hh = String(new Date(now).getHours()).padStart(2, '0')
+      return [
+        `## 🍚 你还没吃上${名[现在吃]}`,
+        '',
+        `现在 ${hh} 点多，这一顿还空着。`,
+        '⚠️ 有人问"吃了没" → **照实说没吃**，别顺口说"吃了"。',
+        '⚠️ **要把原因带出来**：为什么还没吃（在忙 / 在路上 / 排不上 / 想省着点）——',
+        '  只回"还没呢"太干，她会自己补半句，哪怕只是"等会儿"。',
+        '⚠️ 饿就承认，但分量是**小声抱怨**那种，别喊得像要饿晕了。',
+      ].join('\n')
+    }
+    return ''
+  }
+
+  /* ③ 正在吃 */
 
   if (s.status === 'eating') {
     const left = Math.max(0, Math.round((s.until - now) / 60000));
@@ -322,7 +457,12 @@ export function hint(now = Date.now()) {
       `你 ${agoText(now - s.at)}开始吃的，估计还要 ${left} 分钟左右。`,
       // ⚠️ 2026-09-18：把"吃了什么"也给她（存的是她那句话的原文）——
       //    不然群友问"你吃的什么"，她只能现编一个。
-      ...(此刻这顿 ? [`这一顿你吃的是：**${此刻这顿}** —— 有人问吃的什么就照这个说。`] : []),
+      ...(此刻这顿
+        ? [
+            `这一顿你吃的是：**${此刻这顿}** —— 有人问吃的什么就照这个说。`,
+            '🚫 **别另编一个别的** —— 就是这一样，说岔了比自己没吃还怪。',
+          ]
+        : []),
       '⚠️ 这期间有人叫你一起吃饭 / 问你在干嘛 → 直说**正在吃**，**别又答应一顿**。',
       '⚠️ 别人问你别的（正事、服务器、聊天）照样答，吃饭只影响"要不要再吃一顿"这件事。',
     ].join('\n');
@@ -380,6 +520,23 @@ export async function planMeal({ context = "", personaHint = "", force = false, 
   const d = 本地日(now)
   if (meals.date !== d) meals = { date: d, breakfast: null, lunch: null, dinner: null }
   if (meals[slot]) return false
+  /* ⚠️ 2026-12-03：**小概率"没吃上"** —— 用户要求
+   *   「可以有没吃饭的情况，比如卖完了或者外卖被偷了，但是几率要小」。
+   *   掷骰放在调模型**之前**：既省钱，也因为"没吃上"压根不需要生成内容。
+   *   ⚠️ 上午饭/午饭/晚饭**各自独立**掷 —— 不是"一天最多饿一次"，
+   *      连着两顿没吃上才是"今天真惨"那种一天（概率 0.12² ≈ 1.4%，够稀有）。 */
+  const 跳过率 = (() => {
+    const v = Number(cfg().skipChance)
+    return Number.isFinite(v) && v >= 0 ? v : 0.12
+  })()
+  if (Math.random() < 跳过率) {
+    const reason = 抽原因()
+    meals[slot] = { what: '', at: now, skipped: true, reason }
+    state = { status: 'skipped', at: now, until: 0, what: '', reason, source: '生成' }
+    save()
+    log.info(`[吃饭] 今天的${{ breakfast: '早饭', lunch: '午饭', dinner: '晚饭' }[slot]}没吃上：${reason}`)
+    return true
+  }
   planning = true
   try {
     const { phrase } = await import('./llm.js')
@@ -417,6 +574,13 @@ export async function planMeal({ context = "", personaHint = "", force = false, 
       return false
     }
     meals[slot] = { what, at: now }
+    /* ALREADY_PATCHED_PLAN_UPDATES_STATE —— 2026-12-03（用户：「为什么吃饭状态没有更新」）——
+     *   现场：`meals.lunch` 11:03 已经生成了「便利店半价饭团配自己腌的黄瓜」，
+     *   可**状态卡片上还是 12-02 08:53「两个饭团」**（1.1 天前的）✗
+     *   真因：这段只写 `meals[slot]`，**没动顶层的 `state`（status/at/what/source）**
+     *   ⇒ 顶层那四个字段永远停在"最后一次从对话里抽到的"那一顿上。
+     *   ⇒ 生成完顺手把顶层也更新成这一顿 ✓ */
+    state = { status: 'done', at: now, until: 0, what, source: '生成' }
     save()
     log.info(`[吃饭] 今天的${{ breakfast: '早饭', lunch: '午饭', dinner: '晚饭' }[slot]}：${what}`)
     return true
@@ -431,17 +595,36 @@ export async function planMeal({ context = "", personaHint = "", force = false, 
 /**
  * **外部**告诉她"这一顿吃了什么"（对话里对方说「带你去吃火锅」、日常事件写「被同事拉去吃面」）。
  * ⚠️ 会覆盖 `planMeal()` 自动生成的那份 —— 真实发生的事优先于"估的" ✓
+ *
+ * ⚠️ 2026-12-03：现在也能记**"没吃上"**（`skipped: true` + `reason`）——
+ *    剧情里写"外卖被偷了"、群里她自己说"排了半天队没吃上"，
+ *    都该落成**同一件事的两面**：这一顿是空的，而且知道为什么空 ✓
  */
-export function setMeal({ what = "", status = "done", at = Date.now(), source = "" } = {}) {
-  const w = String(what || "").trim().slice(0, 60)
-  if (!w) return false
+export function setMeal({
+  what = '',
+  status = 'done',
+  at = Date.now(),
+  source = '',
+  skipped = false,
+  reason = '',
+} = {}) {
   const d = 本地日(at)
   if (meals.date !== d) meals = { date: d, breakfast: null, lunch: null, dinner: null }
   const slot = slotNow(at) || 'dinner'
+  if (skipped) {
+    const r = String(reason || what || '').trim().slice(0, 80)
+    meals[slot] = { what: '', at, skipped: true, reason: r }
+    state = { status: 'skipped', at, until: 0, what: '', reason: r, source }
+    save()
+    log.info(`[吃饭] 记到一顿没吃上（${source || '?'}）：${r}`)
+    return true
+  }
+  const w = String(what || '').trim().slice(0, 60)
+  if (!w) return false
   meals[slot] = { what: w, at }
-  state = { status: status === "eating" ? "eating" : "done", at, until: 0, what: w, source }
+  state = { status: status === 'eating' ? 'eating' : 'done', at, until: 0, what: w, source }
   save()
-  log.info(`[吃饭] 从对话/事件里记到一顿（${source || "?"}）：${w}`)
+  log.info(`[吃饭] 从对话/事件里记到一顿（${source || '?'}）：${w}`)
   return true
 }
 
@@ -450,15 +633,24 @@ export function brief(now = Date.now()) {
   try {
     const t = todayMeals(now)
     const 名 = { breakfast: '早饭', lunch: '午饭', dinner: '晚饭' }
+    /* ⚠️ 2026-12-03：「没吃上」必须写进这一行 ——
+     *    lite 那版提示词短，只靠这一句带状态；漏了就等于"她今天没吃饭"完全隐身 ✗ */
     const rows = Object.keys(名)
-      .filter((k) => t[k] && t[k].what)
-      .map((k) => `${名[k]}${t[k].what}`)
+      .map((k) => {
+        const m = t[k]
+        if (!m) return ''
+        if (m.skipped) return `${名[k]}没吃上（${m.reason || '没吃到'}）`
+        return m.what ? `${名[k]}${m.what}` : ''
+      })
+      .filter(Boolean)
+    const s = current(now)
+    const 饿着 = s.status === 'skipped' || Object.keys(名).some((k) => t[k] && t[k].skipped)
     if (!rows.length) {
-      const s = current(now)
       if (s.status === 'eating') return '正在吃（还没说吃了什么）'
+      if (s.status === 'skipped') return `这顿没吃上（${s.reason || '没吃到'}），正饿着`
       return ''
     }
-    return rows.join('；')
+    return rows.join('；') + (饿着 && s.status !== 'done' ? '｜现在饿着，别装吃过' : '')
   } catch {
     return ''
   }

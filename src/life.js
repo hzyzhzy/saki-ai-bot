@@ -1075,6 +1075,24 @@ export async function compose(planObj, extra = {}) {
   const eventDesc =
     sceneText && sceneText !== tpl.text ? `【${sceneText}】里，${tpl.text}` : tpl.text;
   // （`place` 在上面掷随机方向之前就算好了，见那段注释）
+  /* ⚠️⚠️⚠️ 2026-12-08 加（用户：「**状态机的信息应该还要注入日常**」——
+   *   查证：`where` / `meal` / `scene` 三个状态机原来**只在主聊天**（`buildSystemPrompt`
+   *   的 `_tailSlot`）注入，**日常事件这条路一个都没有** ✗
+   *   ⇒ 她会写出"我刚吃饱"但其实今天还没吃饭、或者把位置写回日程上的教室。
+   *
+   *   ⚠️ `scene`（湿/到顶/衣/攻）**故意不注入** —— 那是剧情现场状态，
+   *      日常事件里冒出来很怪（而且会被当成她主动提那件事）。
+   *   ⚠️ 用动态 import + try 包裹：这两个模块挂了也不能让日常事件整体失败。 */
+  let whereHintL = '';
+  let mealHintL = '';
+  try {
+    const w = await import('./where.js');
+    whereHintL = String(w.hint?.() ?? '');
+  } catch { /* 位置状态机不可用就当没有 */ }
+  try {
+    const m = await import('./meal.js');
+    mealHintL = String(m.hint?.() ?? '');
+  } catch { /* 吃饭状态机不可用就当没有 */ }
   const lines = [
     todayLine ? `今天是：${todayLine}` : '',
     bdLine,
@@ -1087,6 +1105,12 @@ export async function compose(planObj, extra = {}) {
       ? `📍 这件事发生在【${place}】—— **别把地方挪走**（别写成天台、教室、家里这种别处），` +
         `那里有什么、旁边是谁，都要跟【${place}】对得上。`
       : '',
+    // ⚠️ 2026-12-08：**她此刻的真实状态**（位置 / 吃饭）—— 以前这两条只进主聊天，
+    //    日常事件完全不知道她在哪、吃过没有 ⇒ 会写出前后矛盾的事 ✗
+    whereHintL ? `\n${whereHintL}` : '',
+    mealHintL ? `\n${mealHintL}` : '',
+    '⚠️⚠️ 上面「你此刻在哪 / 吃过没有」是**事实** —— 这件事要跟它对得上：',
+    '   🚫 别写成还在别的地方、也别在这件小事里莫名其妙"刚吃完饭"或"还没吃"（除非上面那条说了）。',
     '⚠️⚠️ 上面那句**别原样复述** —— 具体那一下到底怎么样（在哪儿、旁边有没有人、你心里怎么想）',
     '   **完全由你自己定**，也可以换成同一类的别的小事。',
     '   ⚠️ **每次都写出不一样的那一下** —— 别像在填模板，也别用「谁也没…」这种套话开头。',

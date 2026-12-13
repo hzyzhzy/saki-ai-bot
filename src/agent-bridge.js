@@ -622,7 +622,41 @@ load();
 //      · 她聊天时还会拿它当话题、自己圆一套说法（现场就是「那个简历的活，我停了…
 //        我压根不知道从哪写起」—— 那个活其实是被重启打断的，她自己编了个理由 ✗）
 //    ⇒ 启动时**直接清掉**：跨进程的"正在跑"没有任何意义 ✓
-if (state.running) {
+/**
+ * ⚠️⚠️⚠️ 2026-12-02 加：**"启动清理"只能由"真接管这个号"的进程做**。
+ *
+ * 现场（20:22 那单）：20:22:41 派活开跑 → **20:23:16 有一个多余的 `src/index.js` 启动**
+ * （端口 3099 还占着 ⇒ 它连协议端都没连上就退了），可它一加载本文件就执行了下面那段清理
+ * ⇒ 把**正在跑的那单标成 `killed`** + 塞进 `state.resume`「排队等着自动接着做」✗
+ * 结果：用户等着的那单白跑 35 秒；而那个进程自己没连上协议端，`resumePending()` 压根没被调用
+ * ⇒ 活也没人接着做，用户看到的就是"答应了但什么都没有" ✗✗
+ *
+ * ⇒ 连 `state/bot.lock` 里那个 pid **还活着、又不是自己** ⇒ 说明**已经有一个实例在跑**，
+ *   这次加载**什么都不许改**（连 `state.running` 都不许清、不许标 killed、不许排队）✓
+ * ⚠️ 正常重启不会误伤：旧进程已经死了（`process.kill(pid,0)` 抛错）⇒ 照旧清理 + 排队接着做 ✓
+ * ⚠️ 也别指望靠这个"提前 exit"：本文件会被测试脚本 / 一次性脚本 import，
+ *   import 时就 exit 会把那些脚本一起干掉 —— 所以这里**只跳过清理，不退出** ✓
+ */
+function anotherInstanceAlive() {
+  try {
+    const j = JSON.parse(readFileSync(join(stateDir(), 'bot.lock'), 'utf8'));
+    const pid = Number(j?.pid ?? 0);
+    if (!pid || pid === process.pid) return false;
+    process.kill(pid, 0); // 进程还在 ⇒ 不抛
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const busyElsewhere =
+  (state.running || hist.tasks.some((t) => t && t.status === 'running')) && anotherInstanceAlive();
+if (busyElsewhere) {
+  log.warn(
+    '[任务] 已经有一个实例在跑（bot.lock 里的 pid 还活着）⇒ 这次启动**不碰**正在做的活：' +
+      '不标 killed、不清 state.running、不排队重跑（那种"多余的第二个进程"会让用户等着的那单白跑 ✗）',
+  );
+} else if (state.running) {
   const t = String(state.running.task ?? '').slice(0, 40);
   // ⚠️⚠️⚠️ 2026-10-14 改（用户：「**以后重启不要断掉之前的任务，要自动恢复**」）：
   //    原来是**直接清掉** ✗ ⇒ 那个活就**永远没了**（她甚至会在群里自己编个理由 ✗）
@@ -635,17 +669,20 @@ if (state.running) {
 }
 // ⚠️ 2026-10-14：任务历史里那条"正在跑"也要**标成被打断** ——
 //    不然任务页上它**永远显示 running** ✗（用户截图问过：「为什么没有显示的」）
-try {
-  let changed = false;
-  for (const t of hist.tasks) {
-    if (t && t.status === 'running') {
-      t.status = 'killed';
-      t.endedAt = Number(t.endedAt) || Date.now();
-      changed = true;
+// ⚠️ 2026-12-02：这一整段也要跟着 `busyElsewhere` 一起跳过（见上面那条注释）
+if (!busyElsewhere) {
+  try {
+    let changed = false;
+    for (const t of hist.tasks) {
+      if (t && t.status === 'running') {
+        t.status = 'killed';
+        t.endedAt = Number(t.endedAt) || Date.now();
+        changed = true;
+      }
     }
-  }
-  if (changed) saveHist();
-} catch {}
+    if (changed) saveHist();
+  } catch {}
+}
 
 /** 测试用：把状态清干净 */
 export function __reset() {
@@ -2303,17 +2340,68 @@ export function recentDoneNote({ max = 3, withinMs = 6 * 3600 * 1000 } = {}) {
       when = new Date(Number(t.endedAt)).toLocaleTimeString('zh-CN', { hour12: false }).slice(0, 5);
     } catch {}
     const arts = (Array.isArray(t.arts) ? t.arts : []).map((a) => a?.name).filter(Boolean).join('、');
-    const st = label[String(t.status ?? '')] ?? String(t.status ?? '');
-    return `· ${when}「${String(t.task ?? '').slice(0, 40)}」→ ${st}${arts ? `，东西是 ${arts}` : ''}`;
+    /* ⚠️⚠️ 2026-12-02 修（现场：他问「用 Astra 做火箭动画，现在应该可以了吧」，
+     *   她答「做好了呀，20 点那会儿就出来了 / 视频自动发群里了，你没刷到？」——
+     *   而那一单**从头到尾没产出过任何文件**，`sent-arts.json` 里也没有它 ✗✗）
+     *   真因不在她乱编：`status === 'done'` 一律标「做好了」，下面还无条件断言
+     *   「东西你已经发到群里了」⇒ **提示词把不存在的事写成了事实**，她只是照着说 ✗
+     *   ⇒ ① 零产物不许标「做好了」② 「发到群里了」只对真有产物的成立 */
+    const st =
+      String(t.status ?? '') === 'done' && !arts
+        ? '跑完了，但**没有任何文件产出**'
+        : (label[String(t.status ?? '')] ?? String(t.status ?? ''));
+    /* ⚠️ 任务原话里可能带换行（实测一道数学题的题干被原样塞进来，一行变三段、把注入格式打乱）⇒ 先折成单行 */
+    const title = String(t.task ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    return `· ${when}「${title}」→ ${st}${arts ? `，东西是 ${arts}` : ''}`;
   });
   return [
     '【你最近做完的活】他要是问起这些（「那个 py 怎么用」「刚才那个呢」），就照这些接上 ——',
-    '🚫 别说"哪个 / 发来看看"这种像不知道的话；东西你已经发到群里了，需要就说清它是干什么用的。',
+    '🚫 别说"哪个 / 发来看看"这种像不知道的话。',
+    '✅ **写了「东西是 xxx」的那些**才算真做出来了、才发到群里了，说清它是干什么用的就行；',
+    '⚠️ **写了「没有任何文件产出」或「没弄成」的那些** ⇒ 🚫 不许说"做好了 / 已经发群里了"，',
+    '   那是根本没东西可发；他问起就照实说那次没做出来，🚫 也别许"我再给你发一遍"这种空话。',
     ...lines,
   ].join('\n');
 }
 
 /** 最近**做完**的那一条（`recentDoneNote` 用的同一份数据） */
+/**
+ * 最近一条**失败**的活 + 它的报错摘要（`催进度` 在"手上没有活"时用它）。
+ *
+ * ⚠️ 2026-12-02 加（用户：「如果上一次报错了，催进度可以获取到报错的详细情况」）——
+ *   原来 `催进度` 只查"正在跑的"（`runningNote`），没在跑就直接返回「手上没有在做的活」，
+ *   于是"上一单为什么没成"永远查不到 ✗
+ *
+ * @param {string} [gid] 只找这个群的（空 = 不限）
+ * @returns {string} 有就返回一段材料，没有返回空串
+ */
+export function lastFailedNote(gid = '', { withinMs = 6 * 3600 * 1000 } = {}) {
+  const now = Date.now();
+  const want = String(gid ?? '').trim();
+  const list = hist.tasks.filter(
+    (t) =>
+      t &&
+      String(t.status ?? '') === 'failed' &&
+      t.endedAt &&
+      now - Number(t.endedAt) <= withinMs &&
+      (!want || String(t.gid ?? '') === want),
+  );
+  const t = list[list.length - 1];
+  if (!t) return '';
+  let when = '';
+  try {
+    when = new Date(Number(t.endedAt)).toLocaleString('zh-CN', { hour12: false }).slice(0, 16);
+  } catch {}
+  const why = String(t.errorNote ?? '').replace(/\s+/g, ' ').trim();
+  return [
+    '【上次那个活没做成，原因在这】',
+    `· ${when}：「${String(t.task ?? '').slice(0, 50)}」`,
+    why ? `· 卡在：${why.slice(0, 300)}` : '· 那次跑完没有任何输出（连报错都没打印），不知道卡在哪',
+    '⚠️ 用你自己的话把这件事说清：说清没成、说清卡在哪一步；',
+    '把技术词、报错原文、文件路径、退出码全换成人话。🚫 别贴原文，也别假装做成了。',
+  ].join('\n');
+}
+
 export function recentDoneTask({ withinMs = 6 * 3600 * 1000 } = {}) {
   const now = Date.now();
   // ⚠️⚠️ 2026-10-21 修（用户：「**752 群完全没有母鸡卡的产物**」）——
@@ -2609,7 +2697,8 @@ function sdkJsonRpcRunner(taskText, hooks = {}) {
   //    长上下文里末尾最不容易被漏掉，而且正好接在"任务原文"后面（规则 5 说的"下面"）
   const taskDir = String(hooks.taskDir ?? '').trim();
   const dirHint = taskDir
-    ? `\n\n本次任务文件夹（上面规则 5 说的那个路径，产物全部放它根下）：${taskDir}\n`
+    ? `\n\n本次任务文件夹（上面规则 5 说的那个路径，产物全部放它根下）：${taskDir}\n` +
+      '⚠️ 这个文件夹里**已经有的文件**（比如 `附件1.png`）是对方发来的素材 —— 可以直接看、可以改，别当它们不存在 ✓\n'
     : '';
   // ⚠️ 2026-10-13：「这次要不要夹带她自己的私货」（和她有关才夹带，无关明着禁止）——
   //    同样是**末尾**，和任务文件夹那段一起，是整段提示词里最后看到的两块
@@ -2978,7 +3067,8 @@ function cliRunner(taskText, hooks = {}) {
   // ⚠️ 任务文件夹（`startRun` 建好传进来的）—— 钉在提示词**末尾**，长上下文里末尾最不容易漏
   const taskDir = String(hooks.taskDir ?? '').trim();
   const dirHint = taskDir
-    ? `\n\n本次任务文件夹（上面规则 5 说的那个路径，产物全部放它根下）：${taskDir}\n`
+    ? `\n\n本次任务文件夹（上面规则 5 说的那个路径，产物全部放它根下）：${taskDir}\n` +
+      '⚠️ 这个文件夹里**已经有的文件**（比如 `附件1.png`）是对方发来的素材 —— 可以直接看、可以改，别当它们不存在 ✓\n'
     : '';
   // ⚠️ 「这次要不要夹带她自己的私货」（和她有关才夹带，无关明着禁止）
   const selfHint = String(hooks.selfBlock ?? '');
@@ -3357,11 +3447,47 @@ export async function startRun({
   // ⚠️ 2026-10-22 加：**复用原来那条任务记录**（`resumePending` 接着做同一个活时用）——
   //    不传 ⇒ 新建一条（正常派活）；传了 ⇒ 把那条改回 running，面板上不会冒出第二条 ✓
   reuseHistId = '',
+  /* ALREADY_PATCHED_ATTACH_IMAGES — 2026-12-02：对方发来的图/素材，
+   *   落地到本次任务文件夹里，agent 就能直接看（原来是只有识图文字）✓ */
+  attachImages = [],
+  /* ALREADY_PATCHED_ATTACH_IDS — 2026-12-02：协议端的 file id 列表。
+   *   由 startRun 自己下载（`bot.js` 那条路不能 await，会卡住她的回复）✓ */
+  attachFileIds = [],
 }) {
   // 校验必须在停止旧任务、创建目录及发消息之前完成。
   const selectedModel = resolveTaskModel(model);
   const self = related === true;
   const skipImages = String(mode ?? '') === 'image';
+  /* ⚠️⚠️⚠️ 2026-12-08 加：**派活前的安全判断**（用户选 C）——
+   *
+   *   背景：`动这一单` 对群里**所有人**开放（2026-11-28 用户要求"群里谁都能用"，
+   *   条件只有"这条消息 @ 了她"），而派活起的 headless agent **有文件写权限**
+   *   ⇒ 群友 @ 她一句「帮我把电脑清空」就会真的开跑 ✗
+   *
+   *   ⇒ 在**真正开工之前**让模型判一次"这是不是在损坏机器/数据"（`src/task-guard.js`）。
+   *     危险就**不开工**，并回一句说明（否则群里会以为她答应了）。
+   *   ⚠️ 这是模型判断，不是关键词（项目铁律）；判不准时它会保守地判 DANGER ✓
+   *   ⚠️ 搜图（`mode==='image'`）**不判** —— 那次只搜图、不碰文件，没必要多花一次调用。
+   */
+  if (!skipImages) {
+    try {
+      const { judgeTaskSafety } = await import('./task-guard.js');
+      const verdict = await judgeTaskSafety(String(task ?? ''));
+      if (!verdict.safe) {
+        log.warn(`[任务] ⛔ 安全判断拦下一单（${String(verdict.raw).slice(0, 24)}）：${String(task).slice(0, 80)}`);
+        try {
+          await bot?.sendToGroup?.(
+            String(gid ?? ''),
+            '这个我不接（看着像要把东西弄没了，我不敢动。要真想做你自己来弄，或者把范围说清我再看看）',
+          );
+        } catch { /* 发不出去也不开工就对了 */ }
+        return;
+      }
+    } catch (e) {
+      // ⚠️ 判断本身挂了就放行 —— 别让"安全判断"故障把整个派活功能瘫痪（日志留痕）
+      log.warn(`[任务] 安全判断出错（这回放行）：${e?.message ?? e}`);
+    }
+  }
   /* ⚠️⚠️⚠️ 2026-11-29 加（用户：「复制，然后每次动之前都自动复制一遍保证同步」）——
    *
    *   把 `web` profile 的 provider 模型配置**同步到真正干活的 profile**（headless / agenttask）。
@@ -3521,6 +3647,42 @@ export async function startRun({
       arts: collectArtifacts(dir).map((a) => ({ name: a.name, size: a.size })),
       ...patch,
     });
+  /* ALREADY_PATCHED_ATTACH_IMAGES：把附件写进任务文件夹（失败只记日志，不挡派活） */
+  try {
+    let imgs = Array.isArray(attachImages) ? attachImages.filter((x) => x && x.buf) : [];
+    /* ALREADY_PATCHED_ATTACH_IDS：把 file id 自己下下来（失败就跳过，绝不挡派活） */
+    const ids = Array.isArray(attachFileIds) ? attachFileIds.filter(Boolean).slice(0, 8) : [];
+    if (ids.length) {
+      try {
+        const vc = await import('./vision-cache.js');
+        for (const f of ids) {
+          try {
+            const r = await bot.call('get_image', { file: String(f) });
+            const u = r?.data?.file ?? r?.file ?? r?.data?.url ?? r?.url;
+            if (!u) continue;
+            const buf = await vc.loadImageBytes(String(u));
+            if (buf?.length) imgs.push({ name: 'img.png', buf });
+          } catch {}
+        }
+        if (imgs.length) log.info(`[任务] 收到 ${imgs.length} 张附件图`);
+      } catch (e) {
+        log.warn(`[任务] 附件下载失败（不影响派活）：${e.message}`);
+      }
+    }
+    if (dir && imgs.length) {
+      mkdirSync(dir, { recursive: true });
+      let k = 0;
+      for (const it of imgs) {
+        k += 1;
+        const ext = String(it.name ?? '').match(/\.(png|jpe?g|gif|webp)$/i)?.[1] ?? 'png';
+        const fp = join(dir, `附件${k}.${ext}`);
+        writeFileSync(fp, it.buf);
+        log.info(`[任务] 附件已放进任务文件夹：${basename(fp)}（${Math.round(it.buf.length / 1024)}KB）`);
+      }
+    }
+  } catch (e) {
+    log.warn(`[任务] 附件落地失败（不影响派活）：${e.message}`);
+  }
   if (dir) state.running.dir = dir;
   save();
   // ⚠️⚠️ 2026-10-19 加（用户：「**群聊的所有工作文件也加个清理机制吧，满 200mb 就删掉日期最早的文件夹。
@@ -4017,7 +4179,14 @@ export async function startRun({
     }
     // ⚠️ 话没说出来，但**东西可能已经做出来了** —— 那就把文件发过去（有才发）
     await sendArtifacts(bot, gid, dir, { skipImages: noTalk, skipAll: noArtifacts }).catch(() => {});
-    finishHist({ status: 'failed', cost, sessionId: String(res.sessionId ?? '') });
+    /* ALREADY_PATCHED_ERROR_NOTE — 2026-12-02：失败原因要**留下来**，
+     *   不然事后问「具体什么报错」只能干瞪眼（现场：她只能答「就是被挡回来了」）✗ */
+    finishHist({
+      status: 'failed',
+      cost,
+      sessionId: String(res.sessionId ?? ''),
+      errorNote: String(tail ?? '').slice(0, 600),
+    });
     await runQueued();
     return { ok: false, cost };
   }

@@ -69,6 +69,8 @@ function ensureLoaded() {
         .map((m) => ({
           role: m.role === 'assistant' ? 'assistant' : 'user',
           content: String(m.content).slice(0, 2000),
+          // ⚠️ 2026-12-12：**读盘也要把 `at` 带回来** —— 否则存了也白存（同 save 那处）
+          ...(Number(m.at) > 0 ? { at: Number(m.at) } : {}),
         }));
       if (list.length) {
         store.set(k, list);
@@ -96,6 +98,12 @@ function flushNow() {
       out[k] = v.slice(-MAX_PER_KEY).map((m) => ({
         role: m?.role === 'assistant' ? 'assistant' : 'user',
         content: String(m?.content ?? '').slice(0, SAVE_CHAR_LIMIT),
+        /* ⚠️⚠️⚠️ 2026-12-12 修（用户第二次报「又读到好久以前的聊天了」）——
+         *   真因就是这里：`remember()` 明明 push 了 `at`（12-07 加的），
+         *   **但落盘这个 map 只留 role/content，把 `at` 丢掉了** ⇒
+         *   文件里 7 个会话 **0 条有 at** ⇒ 我前一天加的 `whenTag()` 一个都吃不到 ✗✗
+         *   ⇒ 这里必须原样带出去。⚠️ 只有真有 at 才写（旧条目别塞个假时间）✓ */
+        ...(Number(m?.at) > 0 ? { at: Number(m.at) } : {}),
       }));
     }
     const f = filePath();
@@ -170,19 +178,97 @@ export function getHistory(key, { rounds, maxChars } = {}) {
    *
    *   ⇒ 取完条数后再按**总字数**从新往旧削，上限走 `config.trigger.historyMaxChars`
    *      （不配 = 只按条数，老行为不变）。
-   *   ⚠️ 从**最新那条往回**累加 ⇒ 保证"最近的话一定在" ✓ */
+   *   ⚠️ 从**最新那条往回**累加 ⇒ 保证"最近的话一定在" ✓
+   *
+   * ⚠️⚠️⚠️ 2026-12-03 20:30 改成**按桶削**（用户：「**history 的首字也做成按桶更新不行吗**」）——
+   *   上面那套"逐条从新往旧累加"有个要命的副作用：**每轮超出的字数略有不同**
+   *   ⇒ 每轮砍在**不同位置** ⇒ 服务端的前缀缓存**每轮都从不同处断** ⇒ history 那 9 千 token
+   *   一次都拿不到缓存（实测 20:05 / 20:08 两次 `100% 相同` 的 system 仍然只有 82.8%）✗
+   *   ⇒ 改成**桶对齐**：每 `BUCKET` 条算一桶，要削就**整桶整桶地削**（永远从最旧那头）。
+   *     这样两次调用之间**桶边界完全一样**，差的只有末尾那几条 ⇒ 前缀能命中 ✓
+   *     （跟 `ctx` 那套"按 10 分钟分桶"是同一个思路，只是粒度换成"条数"）
+   *   ⚠️ 上限仍是 `historyMaxChars`，只是**削的粒度**变了 ⇒ 条数可能多一两条，可接受 ✓ */
+  /* ⚠️ 桶大小 = 12 条（6 轮）。实测（`tools/__hist-bucket-test.mjs`）：
+   *   BUCKET=6 时"连推 3 轮里有 2/3 次前缀稳定" ⇒ 也就是**每 3 轮断一次**，命中率只有 2/3 ✗
+   *   调到 12 ⇒ 每 6 轮才断一次（5/6），而一次只丢 12 条（`historyMaxChars 10000` 下约 720 字，
+   *   占 7%）⇒ 丢的是旧对话，代价可接受 ✓ */
+  const BUCKET = 12;
+  /* ⚠️⚠️⚠️ 2026-12-03 20:52 —— **加"高水位"，平时根本不丢**（用户：「**我不是说了按窗丢头部吗**」）。
+   *   实测（`tools/__bucket-cache-proof.mjs`，真打 API）：
+   *     · **只追加、不丢窗口** ⇒ miss **168**（**99.9%** 命中）✅
+   *     · 窗口满了整体换窗    ⇒ miss 1,198（99.0%）
+   *     · 每轮都削一点（上面那版）⇒ 每次都得重算整个 history ✗
+   *   关键：**丢头部 = 前缀断**。只要这一轮不丢，history 就只是"末尾追加"，
+   *   缓存能一路吃到倒数第二条 ✓
+   *   ⇒ 触发条件从「超过 MAXC 就削」改成「超过 **MAXC × 1.25** 才削」：
+   *     绝大多数轮次一个字都不丢，只有攒到高水位才整桶丢一次 ⇒ 命中率 ≈ 99% ✓
+   *   （代价：条数在 MAXC~1.25MAXC 之间浮动，多出来那点 token 远小于"每次全量重算"） */
+  const HIGH = Math.round(MAXC * 1.25);
   if (MAXC) {
-    let sum = 0;
-    let cut = out.length;
-    for (let i = out.length - 1; i >= 0; i--) {
-      const len = String(out[i]?.content ?? '').length + 6; // +6 ≈ 角色标记的粗估
-      if (sum + len > MAXC) break;
-      sum += len;
-      cut = i;
+    const 字数 = (arr) => arr.reduce((s, x) => s + String(x?.content ?? '').length + 6, 0);
+    /* 平时不动 —— 没到高水位就直接返回（**这是命中的关键**） */
+    if (字数(out) > HIGH) {
+      /* 先把"不满一桶的尾巴"摘出来 —— 尾巴每轮都在长，不参与削的决策 */
+      let 满 = out.length - (out.length % BUCKET);
+      if (满 <= 0) 满 = 0;
+      let 头 = out.slice(0, 满);
+      const 尾 = out.slice(满);
+      const 尾字数 = 字数(尾);
+      /* 从最旧那头整桶整桶地丢，丢到 ≤ MAXC 为止 */
+      while (头.length > 0 && 字数(头) + 尾字数 > MAXC) {
+        头 = 头.slice(BUCKET);
+      }
+      /* 万一只剩尾巴还超（尾巴太长）⇒ 退化成老的逐条削，保证不超限 */
+      if (字数(头) + 尾字数 > MAXC && 尾.length) {
+        let sum = 0;
+        let cut = 尾.length;
+        for (let i = 尾.length - 1; i >= 0; i--) {
+          const len = String(尾[i]?.content ?? '').length + 6;
+          if (sum + len > MAXC) break;
+          sum += len;
+          cut = i;
+        }
+        return 尾.slice(cut);
+      }
+      out = 头.concat(尾);
     }
-    out = out.slice(cut);
   }
   return out;
+}
+
+/**
+ * 把某个历史时刻变成短标签：`[19:41] ` / `[昨天 19:41] ` / `[11/29 19:41] `
+ *
+ * ⚠️⚠️⚠️ 2026-12-11 加（用户：「**为什么现在还是会根据好几天前的消息来回话，
+ *   是历史消息的时间标记还不够明显吗**」）——
+ *
+ *   查证：`remember()` 从 2026-12-07 起就**存了 `at`**（那条注释还写着"拼进 messages 时
+ *   再加回去"），**但那一步从来没做** ⇒ `at` 跟着消息进 `messages` 却没人读，等于白存 ✗
+ *   而 `recent`（ctx 段）那边一直有完整时间标记 —— **只有 history 这条路没时间**，
+ *   于是几天前那句「我去睡了」看起来和刚说的一样 ✗
+ *
+ *   ⚠️ 时刻是**存下来就固定**的 ⇒ 历史文本一字不变 ⇒ **不影响前缀缓存** ✓
+ *   ⚠️ 旧记录没有 `at` ⇒ 返回空串，不加前缀（不报错、不瞎编时间）✓
+ */
+export function whenTag(at, now = Date.now()) {
+  const t = Number(at) || 0;
+  /* ⚠️⚠️ 2026-12-12（用户第二次报「又读到好久以前的聊天了」）——
+   *   存量条目（12-07 之前记的）**一条 at 都没有**，而它们恰恰就是"好久以前"的那批 ✗
+   *   ⇒ **不能返回空串**（空串 = 不加标记 = 看起来和刚说的一样）。
+   *   也不许瞎编时间 ⇒ 统一标一个诚实的 `[较早] `：模型至少知道"这不是刚才那句" ✓ */
+  if (!t) return '[较早] ';
+  const d = new Date(t);
+  const dayStart = (x) => {
+    const y = new Date(x);
+    y.setHours(0, 0, 0, 0);
+    return y.getTime();
+  };
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const days = Math.round((dayStart(now) - dayStart(t)) / 86400000);
+  if (days <= 0) return `[${hm}] `;
+  if (days === 1) return `[昨天 ${hm}] `;
+  if (days === 2) return `[前天 ${hm}] `;
+  return `[${d.getMonth() + 1}/${d.getDate()} ${hm}] `;
 }
 
 export function remember(key, userText, assistantText) {
@@ -191,8 +277,14 @@ export function remember(key, userText, assistantText) {
   if (keep <= 0) return;
 
   const list = store.get(key) ?? [];
-  list.push({ role: 'user', content: userText });
-  list.push({ role: 'assistant', content: assistantText });
+  /* ⚠️⚠️⚠️ 2026-12-07 加 at：**历史必须能看出是哪天说的**。
+   *   现场（用户：「老是把以前的事当作今天发生的」）：
+   *   拼给模型的历史只有「名字：内容」，一条时间都没有 ⇒ 昨天的事被当成刚发生的 ✗
+   *   ⇒ 存的时候带上时刻；拼进 messages 时再加回去（旧记录没有 at 就不加，不报错）。
+   *   ⚠️ 时刻存下后就固定 ⇒ 历史文本稳定，不影响前缀缓存 ✓ */
+  const now = Date.now();
+  list.push({ role: 'user', content: userText, at: now });
+  list.push({ role: 'assistant', content: assistantText, at: now });
 
   // 只保留最近 cap 条（cap 是"给模型看的"的 KEEP_FACTOR 倍，留给剧情时拉长用）
   // ⚠️ 还要**至少够剧情那一档**（`quest.historyRoundsFactor` 被调大时不能反而拿不到）✓

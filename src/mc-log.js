@@ -499,10 +499,39 @@ export function parseLog(text) {
   const stackFrames = [];
 
   for (const l of lines) {
+    /* ALREADY_PATCHED_MCLOG_NOISE —— 2026-12-01 加（用户：「这个的解析为什么有点不清楚」）
+     *   真实现场：一份崩溃报告解析出 12 条 ClassNotFoundException，全是 mixin 的噪音
+     *   （`[mixin/] Error loading class: xxx` 是 **WARN**，没装那个模组就报，每次启动都有），
+     *   而唯一真正的根因 `UnsupportedClassVersionError` 被它们淹掉了 ⇒ 她答成「模组对不上」✗
+     *   ⇒ ① mixin 那批不进 exceptions  ② ClassNotFoundException 只有带 `Caused by:` 才算 */
+    const isMixinNoise = /\[mixin\/\]/.test(l) || /Error loading class/i.test(l);
+    /* ALREADY_PATCHED_STDERR_PREFIX —— 2026-12-01：Forge 把 STDERR 包了一层
+     *   `[java.lang.Throwable:printStackTrace:659]: ` 前缀，正则从这串前缀里认出了
+     *   `java.lang.Throwable` ⇒ **每一行堆栈都被当成一条异常** ✗
+     *   而真根因（`Caused by: UnsupportedClassVersionError`）也在这个前缀里，
+     *   ⇒ 不能整行跳过，**剥掉前缀再匹配** ✓ */
+    /* ALREADY_PATCHED_LCLEAN_ANCHOR —— 2026-12-01：
+     *   原行 `[20:58:59] [main/INFO] [STDERR/]: [java.lang.Throwable:printStackTrace:659]: 	at ...`
+     *   锚定行首的写法**匹配不到**（行首是时间戳）⇒ 堆栈每行都被当成一条异常 ✗
+     *   ⇒ 用 `^.*?` 一路剥到那个括号为止 ✓ */
+    const lClean = l.replace(/^.*?\[[^\]]*printStackTrace:\d+\]:\s*/, '');
     // net.minecraftforge / java.lang.* / mixin 报错
-    const m1 = l.match(/(?:Caused by:\s*)?((?:[a-z][\w$]*\.){2,}[\w$]*(?:Exception|Error|Throwable))(?::\s*(.*))?/);
-    if (m1) {
-      exLines.push({ type: m1[1], msg: (m1[2] ?? '').trim() });
+    const m1 = lClean.match(/(?:Caused by:\s*)?((?:[a-z][\w$]*\.){2,}[\w$]*(?:Exception|Error|Throwable))(?::\s*(.*))?/);
+    if (m1 && !isMixinNoise && !/^at\s/.test(lClean)) {
+      const isCNF = /ClassNotFoundException$/.test(m1[1]);
+      const hasCausedBy = /Caused by:/.test(lClean);
+      const mustKeep = /UnsupportedClassVersionError|OutOfMemoryError|NoClassDefFoundError|LinkageError/.test(m1[1]);
+      if (!mustKeep && isCNF && !hasCausedBy) {
+        /* 光秃秃的 ClassNotFoundException（没带 Caused by）⇒ 99% 是探路噪音，不收 ✓ */
+      } else {
+        /* ALREADY_PATCHED_EX_DEDUP —— 同一份崩溃在 debug.log / latest.log /
+         *   输出.txt 里各有一份 ⇒ 同一组异常会重复 4 遍，还是会把结论带偏 ✗ */
+        const _msg = (m1[2] ?? '').trim();
+        const _dup = exLines.some(
+          (e) => e.type === m1[1] && String(e.msg || '').slice(0, 80) === _msg.slice(0, 80),
+        );
+        if (!_dup) exLines.push({ type: m1[1], msg: _msg });
+      }
     }
     // 崩溃报告里的描述块
     if (/^\s*Description:\s*(.+)$/.test(l)) exLines.push({ type: 'Description', msg: l.replace(/^\s*Description:\s*/, '').trim() });
@@ -795,18 +824,20 @@ export function logBlock(parsed) {
       );
     }
   }
+  /* ALREADY_PATCHED_MCLOG_NOISE：**已知问题必须在异常前面** ——
+   *   实测把「Java 版本不对」放在 12 条 ClassNotFound 后面，模型就只答噪音 ✗ */
+  if (parsed.known.length) {
+    parts.push('', '## 【先看这里】系统匹配到的已知问题 —— 这就是根因，优先照它答');
+    for (const k of parsed.known) parts.push(`- **${k.what}**　⇒ 解决办法：${k.fix}`);
+  }
   if (parsed.exceptions.length) {
-    parts.push('', '## 检测到的异常');
+    parts.push('', '## 日志里出现的异常行（⚠️ 多数是噪音，别拿它当结论）');
     for (const e of parsed.exceptions) {
       parts.push(e.type === 'Description' ? `- 描述：${e.msg}` : `- ${e.type}${e.msg ? `: ${e.msg}` : ''}`);
     }
   }
   if (parsed.mods.length) {
     parts.push('', `## 日志里出现的模组/包名`, parsed.mods.join('、'));
-  }
-  if (parsed.known.length) {
-    parts.push('', '## 系统匹配到的**已知问题**（这些是可靠的，优先照它答）');
-    for (const k of parsed.known) parts.push(`- ${k.what}\n  → 解决：${k.fix}`);
   }
   parts.push('', '## 日志关键片段', '```', clipMiddle(parsed.digest, 12000), '```');
   parts.push(

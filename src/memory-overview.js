@@ -13,7 +13,7 @@
 //      是每号自己的，回落会串号（B 号看到 A 号跟那些群的印象）✗
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { KNOWLEDGE_DIR } from './config.js';
+import { KNOWLEDGE_DIR, ROOT } from './config.js';
 // ⚠️ 认识视图要按 QQ 号合并（昵称可以改），映射在 `state/people.json`
 import * as people from './people.js';
 
@@ -255,9 +255,40 @@ export function memoryOverview(kdir) {
       }),
       info(kdir, 'nicknames.md', '名词 / 黑话对照', '群里那些词指的是什么（听到就按这里理解）'),
       info(kdir, 'memes.md', '梗库（人工确认过）', '命中触发词才会被带上，不常驻提示词'),
-      info(kdir, 'memes-auto.md', '梗库 · 自动收录', '`memes-auto.js` 每 16 分钟重写，别手改', {
+      info(kdir, 'memes-auto.md', '梗库 · 自动收录', '`memes-auto.js` 每 6 小时重扫一遍群聊（只统计跨人高频短语），别手改', {
         readonly: true,
       }),
+      /* ⚠️ 2026-12-09 加：**大梗库 `memes.db`（cnmeme.wiki 同步）原来在记忆页根本没列** ——
+       *   用户问过「大梗库自动更新成功了吗」，可页面上连这个文件都看不见，只能靠翻日志。
+       *   ⇒ 补一条，并带上**真实的上次同步时间**（`state/meme-sync.json` 的 lastAt）✓
+       *   ⚠️ 同步节奏 2026-12-09 改过：原来"每 6 小时看一次 + 必须落在 observe.window 那四段
+       *      20 分钟里"，启动时刻一偏就**永远撞不上**（11-29 之后连续 9 天没跑）⇒ 现在
+       *      每 20 分钟看一次、只看"满 7 天没有"，不再受窗口管 ✓ */
+      (() => {
+        try {
+          /* ⚠️ 用 **KNOWLEDGE_DIR**（共享目录）而不是 `kdir` —— memes.db 是三个号共用的，
+           *   副号的 kdir 是 `knowledge/accounts/<QQ>/`，里面没有这个文件 ✓ */
+          const p = join(KNOWLEDGE_DIR, 'memes.db');
+          const st = statSync(p);
+          let lastAt = '';
+          try {
+            const sync = JSON.parse(readFileSync(join(ROOT, 'state', 'meme-sync.json'), 'utf8'));
+            if (sync?.lastAt) lastAt = new Date(Number(sync.lastAt)).toLocaleString('zh-CN', { hour12: false });
+          } catch {}
+          return {
+            name: 'memes.db',
+            label: '梗库 · 大库（cnmeme.wiki）',
+            desc:
+              '`/梗` 查的就是这个库。满 7 天后台同步一次（每 20 分钟看一次该不该跑；只补新词条、不动已有的）' +
+              (lastAt ? `；上次同步 ${lastAt}` : '；⚠️ 还没有同步记录'),
+            size: st.size,
+            mtime: fmtTime(st.mtimeMs),
+            readonly: true,
+          };
+        } catch {
+          return null;
+        }
+      })(),
     ]),
   });
 

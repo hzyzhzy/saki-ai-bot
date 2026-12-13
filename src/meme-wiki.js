@@ -28,7 +28,6 @@ import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { ROOT, KNOWLEDGE_DIR } from './config.js';
 import { log } from './log.js';
-import { quietBlockReason } from './quiet-window.js';
 
 const DB_FILE = join(KNOWLEDGE_DIR, 'memes.db');
 
@@ -39,6 +38,17 @@ const ASK_RE =
   /(?:是)?(?:什么梗|啥梗|什么来头|什么来历|什么出处|什么意思|啥意思|怎么用|怎么接|怎么玩|如何用)(?:啊|呀|呢|的|啊这是)?[？?。！!~～]*$/;
 /** 裸词（2~10 个中英文数字/间隔号，原项目原样） */
 const BARE_RE = /^[\u4e00-\u9fa5A-Za-z0-9·]{2,10}$/;
+
+/* ⚠️⚠️ 2026-11-30 加：「**查一下 X / 帮我查 X / 搜一下 X**」这类"明说要查"的句式。
+ *
+ *   现场（他发「@Saki 查一下滚木」）：`ASK_RE` 只认「X 是什么意思」那种，
+ *   裸词那条也过不了（整句不是裸词）⇒ `pickQuery` 返回空 ⇒ **梗库压根没注入**，
+ *   她的回答是自己现编的（还说「你大半夜不睡就为考我这个」）✗
+ *
+ *   ⚠️ 只在**去掉引导词后剩 1~12 个字**时才认（"查一下今天天气怎么样"这种长句不管，
+ *      那不是梗）✓ 查不到库照旧返回 null ⇒ 什么都不注入，安全 ✓ */
+const LOOKUP_RE =
+  /^\s*(?:帮我|给我|麻烦|你)?\s*(?:查一下|查一查|查查|查下|搜一下|搜一搜|搜搜|搜下|查|搜)\s*[:：]?\s*(.{1,14}?)\s*[。.!！?？~～]*\s*$/;
 
 /** 无语义词（原项目原样） —— 「这是什么梗」里的 head 是"这"，查不出东西 */
 const EMPTY_WORDS = new Set([
@@ -93,6 +103,12 @@ function cleanText(text) {
 export function pickQuery(text) {
   const t = cleanText(text);
   if (!t) return '';
+  /* ⚠️ 先试「查一下 X / 帮我查 X」——他**明说要查**，就直接拿后面那截当查询词 */
+  const lk = LOOKUP_RE.exec(t);
+  if (lk) {
+    const w = String(lk[1] ?? '').trim().replace(/[，,。.！!？?~～]+$/g, '');
+    if (w && !EMPTY_WORDS.has(w) && !STOP_WORDS.has(w) && w.length >= 1 && w.length <= 12) return w;
+  }
   const m = ASK_RE.exec(t);
   if (m) {
     let head = t.slice(0, m.index).replace(/^[ ，,。.！!？?]+|[ ，,。.！!？?]+$/g, '');
@@ -211,9 +227,21 @@ function render(entry) {
   const s = String(entry.summary ?? '').trim();
   const u = String(entry.usage ?? '').trim();
   const o = String(entry.origin ?? '').trim();
-  const lines = [`# 他刚说的这个词，你查到了：**${entry.title}**`];
+  /* ⚠️⚠️⚠️ 2026-11-30 改（现场：他发「@Saki 查一下滚木」，她回
+   *   「滚木……就是啥也没有、等于不存在的意思呗」+「"奖励滚木"就是白给一场空」
+   *   +「**你大半夜不睡，就为考我这个？**」）——
+   *
+   *   两个毛病：
+   *     ① 标题原来写「**你查到了**」⇒ 她以为"这是一次查询任务" ⇒ 答成词条解释（背词典），
+   *        还反过来质问"你为什么考我" ✗
+   *     ② 就算他说的是「查一下 X」，她也该**查完用自己的话说一句就完**，
+   *        而不是把 summary/usage/出处 全念一遍、再点评一句他为什么问 ✗
+   *
+   *   ⇒ 标题**不再提"查"这个动作**（那会让她当成任务）；改成"这个词你本来就知道"；
+   *      再加一条：他说「查一下 X」时怎么答（一句话说清是什么，然后回到聊天）✓ */
+  const lines = [`# 他刚说的这个词，你**本来就知道**是什么意思：**${entry.title}**`];
   if (s) lines.push(`- 意思：${s.slice(0, 200)}`);
-  if (u) lines.push(`- 怎么用 / 怎么接：${u.slice(0, 300)}`);
+  if (u) lines.push(`- 平时怎么用：${u.slice(0, 300)}`);
   if (o) lines.push(`- 出处：${o.slice(0, 200)}`);
   lines.push(
     /* ⚠️⚠️⚠️ 2026-11-29 改（现场：他发「@Saki 遥遥领先」，她回
@@ -221,11 +249,15 @@ function render(entry) {
      *   原来是「别科普、别报这是某某梗、别把解释原样念出来」⇒ 她**知道自己在接梗**了，
      *   于是从"接梗"变成"表演接梗"（证明自己懂），像交答卷 ✗
      *   ⇒ 现在明确：**这不是考点**，别表现出"我知道这个"，直接拿它往下聊 ✓ */
-    '⚠️ **这段是给你当背景的，不是考点**：他只是在正常用这个词，**不是在考你**。\n' +
+    '⚠️ **这段是给你当背景的，不是考点**：他只是在正常说话，**不是在考你**。\n' +
       '🚫 别说「我接住了」「你考我」「这个我知道」「这是某某的梗」这类**交答卷**的话 —— ' +
       '那听着像考试，不像聊天 ✗\n' +
-      '✅ 就当他正常说了句话：**用这个词往下聊**（跟着玩、吐槽、接一句），' +
-      '🚫 别把它的来历/意思讲出来，也别显摆你认识它 ✓',
+      '🚫 **也别反问他为什么问**（「你大半夜不睡就为考我这个」那种）—— ' +
+      '他要真是在考，你也不该点破；就当正常聊天 ✓\n' +
+      '✅ 普通情况：就当他正常说了句话，**用这个词往下聊**（跟着玩、吐槽、接一句），' +
+      '🚫 别把它的来历/意思讲出来，也别显摆你认识它 ✓\n' +
+      '✅ **只有他明说「查一下 X」「X 是什么意思」时**：用**一句话**说清是什么（用你自己的话，' +
+      '不是背词典、不列条目、不念出处），说完就回到聊天 —— 别在这句后面再点评他为什么问 ✓',
   );
   return lines.join('\n');
 }
@@ -270,7 +302,11 @@ function readSyncState() {
  *
  * 节奏与闸门：
  * · 距上次 ≥ **7 天**（11-03→11-05 两天才涨 74 条，一周一次足够）；
- * · 且落在 `observe.window` 那四段里（跟"别随时打断缓存"一个口径）；
+ * · ⚠️ **不再看 `observe.window`**（2026-12-09）：那个窗口是给"要调模型、会顶掉 KV 缓存"的
+ *   后台任务用的；词库同步起的是 detached 子进程，只做网络请求 + 写 memes.db，
+ *   **不占主线程、不碰提示词、不影响缓存命中率** ⇒ 跟着那个窗口走纯属误伤。
+ *   真事故：窗口是每天四段各 20 分钟（全天 80 分钟），而检查是每 6 小时的固定相位
+ *   ⇒ 启动时刻一偏，四个刻度就永远落不进窗口 ⇒ **11-29 之后连续 9 天一次没跑** ✗
  * · 跑的是 `tools/meme-sync.mjs --no-existing`（**只补新词条、不动已有**，约 4~5 分钟）；
  * · 跑完 `knowledge/memes.db` 的 mtime 变了 ⇒ `db()` 下次自动重开 ⇒ **热生效、不用重启** ✓
  * · 手动触发传 `force: true`（界面/排障用）。
@@ -280,7 +316,6 @@ export function maybeSync({ force = false } = {}) {
     const st = readSyncState();
     if (!force) {
       if (Date.now() - Number(st.lastAt ?? 0) < WEEK_MS) return { skipped: '还没到一周' };
-      if (quietBlockReason({ force: false })) return { skipped: '不在观察窗口' };
     }
     const child = spawn(process.execPath, [join(ROOT, 'tools', 'meme-sync.mjs'), '--no-existing'], {
       cwd: ROOT,

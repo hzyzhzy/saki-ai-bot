@@ -1130,8 +1130,15 @@ export function selectFor(text, opts = {}) {
   if (needServer || topics.length) {
     // 提到服务器了、但一份主题都没判出来 → 兜底带最常见的那份（basic）
     const use = topics.length ? topics : ['server-basic.md'];
-    for (const f of use) picked.push(f);
-    for (const f of SERVER_FILES) if (!use.includes(f)) skipped.push(f);
+    /* ALREADY_PATCHED_FIXED_ORDER —— 2026-12-03（用户：「A，然后把每轮必变的最好改成分桶输入」）——
+     *   原来按 `topics` 的顺序 push，而 `serverTopicsFor` 是**按这句话的打分排**的
+     *   ⇒ 这轮问"群规"带 rules、下轮问"地名"带 world ⇒ **拼接顺序变了**
+     *   ⇒ 实测两轮提示词**公共前缀只有 65.7%**（在"教学录入"之后直接岔开），
+     *     后面 5 万多字全按原价重算 ⇒ 同群连续聊命中率才 55~80% ✗
+     *   ⇒ 改成**永远按 SERVER_FILES 的固定顺序** push（选中哪几份都一样）✓ */
+    const useSet = new Set(use);
+    for (const f of SERVER_FILES) if (useSet.has(f)) picked.push(f);
+    for (const f of SERVER_FILES) if (!useSet.has(f)) skipped.push(f);
   } else {
     for (const f of SERVER_FILES) skipped.push(f);
   }
@@ -1441,7 +1448,10 @@ export function knowledgeText(opts = {}) {
         bits.push(
           '## 你对他是什么印象（你自己归纳的，会随日子更新）\n' +
             '⚠️ 这是**你的判断**，不是别人告诉你的；说话时它影响你的语气和反应，' +
-            '但 🚫 **别把它当清单念出来**，也别跟人复述"我觉得你是个…的人" ✗\n\n' +
+            '但 🚫 **别把它当清单念出来**，也别跟人复述"我觉得你是个…的人" ✗\n' +
+            '⚠️ **判断要按日子更新**：像「他在备考」「他最近在忙某件事」这种**有时效的**，' +
+            '先看下面往事区**最新的日期**，过时的就别当现状说' +
+            '（例：11/28 看到「考完一科还惦记下一科」，不代表 12 月还那样）✗\n\n' +
             ownerImp +
             '\n',
         );
@@ -1453,7 +1463,25 @@ export function knowledgeText(opts = {}) {
             '）\n' +
             '⚠️ **同一件事别反复提**；该接的时候顺口带一句就行，别逐条汇报。\n' +
             '⚠️ 他随口说起一个目标 / 一个习惯 / 一件以前的事，**你自己想到就翻**' +
-            '（不用等他问）—— 翻到了就自然地接话，不用报出处。\n\n' +
+            '（不用等他问）—— 翻到了就自然地接话，不用报出处。\n' +
+            /* ALREADY_PATCHED_STALE_TIME
+             *   现场（2026-12-01 用户：「我按道理早就考完了」）：她说「明天考完记得跟我说一声」，
+             *   而往事里写的是「2026-11-28 17:01 ｜ 他说明天还要考行测」⇒ 那个「明天」是 11-29 ✗
+             *   ⇒ 相对时间必须按**那条记录自己的日期**换算，不能当成今天说的。 */
+            '⚠️⚠️ **每条开头的日期，是「写那条的时候」，不是现在** ——\n' +
+            '   里面的「明天 / 后天 / 下周 / 这周 / 待会儿」都是**那时候的说法**，早就过去了。\n' +
+            '   ⇒ 想知道那件事到底在哪天，**拿那条的日期算一遍，再跟今天比**。\n' +
+            '   例：写「2026-11-28 ｜ 他说明天要考」⇒ 那是 **11-29** 的事，不是「明天」✗\n' +
+            '   🚫 **别把旧记录里的「明天 / 还没做 / 待办」当成现在还没发生** —— 先算日期；\n' +
+            '      已经过去的事就别催、别提、也别再问「考完了吗」这种 ✗\n' +
+            /* ALREADY_PATCHED_DATE_WINS
+             *   现场：她在思考里算出「今天 12-01，那个 11月29号 对不上」，
+             *   然后写「别搞太复杂」，把旧结论又重复了一遍 ✗
+             *   ⇒ 光给日期不够，必须明令：对不上就按日期说。 */
+            '⚠️⚠️ **旧记录跟你算出来的对不上时，一律以日期为准** ——\n' +
+            '   例：旧记录说「明天要考」，可按日期算早过了 ⇒ 🚫 **别把旧话再答一遍**；\n' +
+            '   该说的是「那早过去了吧」「你不是已经考完了吗」，或者直接问他现在什么情况。\n' +
+            '   🚫 **不许用「别搞太复杂」把矛盾糊过去** —— 你算出来不对，就按算出来的说 ✗\n\n' +
             ownerRecent.map((x) => x.lines.join('\n')).join('\n'),
         );
       }
@@ -1480,6 +1508,80 @@ export function knowledgeText(opts = {}) {
      *   （实测命中 0~1%、单次 10 万 tok 花 0.1 元）✗
      *   ⇒ 交给 pushTail：内容一个字不少、照样永远注入，但落在最末尾 ✓ */
     pushTail(['# 【这个群自己的资料】', '', gf.content].join('\n'));
+  }
+
+  /* ⚠️⚠️ 2026-12-04：**跨群补人**（用户：「不是已经按 QQ 号合并了吗」）——
+   *
+   * ## 现场
+   * `@Saki 你还记得我不喵` → 她回「……mmmawa 啊」「想不起来，之前真没聊过吧？」
+   * 而 `mmmawa`（QQ 10000013）的画像**明明写在** `knowledge/groups/200000001.md` 里 ✗
+   * 真因：`groups/<群号>.md` 按群隔离，同一个人在 A 群的画像 B 群看不到；
+   * `state/people.json` 只记「谁在哪些群出现过」，**没有画像内容**。
+   *
+   * ## 为什么放在 `pushTail`（volatile）而不是 main
+   * 用户明确要求「**不要影响缓存率**」。这段是**按需**的（提到谁才补谁）⇒
+   * 放 main 会让 system 每轮长短不一、前缀必断 ✗
+   * `pushTail` 在 `split:true` 时走 `vol` ⇒ 最终落到**固定槽 `volatile`**（已切出 system）✓
+   *
+   * ## 判据
+   * · 只补**当前这句话 / 最近群聊里真的出现了名字**的人
+   * · 本群资料里已经有这个名字 ⇒ 不补
+   * · 最多 4 个，每个描述截 200 字
+   * · 明确标注「**他不在这个群**」，别把别群的事搬过来（那是"串群"的来源）✗
+   */
+  try {
+    const 探 = String(opts.text ?? '') + '\n' + String(opts.senderName ?? '');
+    if (探.trim() && gid) {
+      const 本群 = String(gf?.content ?? '');
+      const now = Date.now();
+      const cache = (globalThis.__gpeople ??= {});
+      let 全表 = cache.map;
+      if (!全表 || now - (cache.at ?? 0) > 30000) {
+        全表 = [];
+        for (const [g2, f2] of groupFiles) {
+          if (g2 === gid || !f2?.content) continue;
+          const txt = String(f2.content);
+          /* 自动区：`- 名字：描述 <!--u:QQ-->` */
+          for (const m of txt.matchAll(/^\s*[-*]\s*([^：:\n]{1,30})[：:]\s*([^\n]*?)\s*<!--u:(\d+)-->/gm)) {
+            const 名 = m[1].trim();
+            const desc = m[2].replace(/<!--.*?-->/g, '').trim();
+            if (名 && desc) 全表.push({ 名, desc });
+          }
+          /* 手写表格：`| **名字** | 描述 |`（200000001.md 那种） */
+          for (const m of txt.matchAll(/^\|\s*\*\*([^*|\n]{1,30})\*\*\s*\|\s*([^|\n]{4,})\|/gm)) {
+            const 名 = m[1].trim();
+            const desc = m[2].trim();
+            if (名 && desc && 名 !== '群友') 全表.push({ 名, desc });
+          }
+        }
+        cache.map = 全表;
+        cache.at = now;
+      }
+      const 捞 = [];
+      const seen = new Set();
+      for (const p of 全表) {
+        if (seen.has(p.名) || 本群.includes(p.名)) continue;
+        if (!探.includes(p.名)) continue;
+        seen.add(p.名);
+        捞.push(`- ${p.名}：${p.desc.slice(0, 200)}`);
+        if (捞.length >= 4) break;
+      }
+      if (捞.length) {
+        pushTail(
+          [
+            '',
+            '## 你以前在**别的群**见过这个人（**别当成这个群发生的事**）',
+            ...捞,
+            '⚠️ **他不在这个群** —— 上面只当"这人是谁"用；',
+            '🚫 别拿来说"咱们之前聊过"，也别把别群的事搬过来 ✗',
+          ].join('\n'),
+        );
+      }
+      /* ⚠️ 临时诊断（查完改回 debug） */
+      log.info(`[跨群补人] gid=${gid} 探=${探.length}字 表=${全表.length} 捞=${捞.length}`);
+    }
+  } catch (e) {
+    log.debug(`[跨群补人] 跳过：${e.message}`);
   }
 
   // ★★ 2026-09-17（用户要求）：「**在群聊聊天时也调用正在对话的那个人的私聊库**」。

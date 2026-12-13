@@ -31,6 +31,18 @@ const chars = entries.reduce((n, e) => n + String(e.title).length + String(e.bod
 console.log(`账号：${selfId || '（主号）'} ｜ 现有 ${entries.length} 条 / 约 ${chars} 字${dry ? ' ｜ dryRun（不写盘）' : ''}`);
 
 const t0 = Date.now();
+/* ⚠️ 2026-11-30：**先清过期的搜索笔记**（默认 7 天，`SAKI_SEARCH_KEEP_DAYS` 可调）——
+ *   搜索工具记进 learn.md 的那些是**临时**的，不删就永远占着那 8000 字预算；
+ *   只动「搜索·」开头的，真笔记一条都不碰 ✓ */
+if (!dry) {
+  try {
+    const 清了 = l.pruneSearch({ days: Number(process.env.SAKI_SEARCH_KEEP_DAYS) || 7 });
+    if (清了) console.log(`清掉 ${清了} 条过期搜索笔记`);
+  } catch (e) {
+    console.log(`清过期搜索笔记失败（不影响压缩）：${e.message}`);
+  }
+}
+
 const r = await m.compactMemory({ selfId, dryRun: dry });
 console.log(`耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 if (r.dryRun) {

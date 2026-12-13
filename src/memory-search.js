@@ -49,6 +49,40 @@ function memoryFiles(gid) {
     out.push(...readMd(join(kdir, 'groups'), `${g}.md`, `群 ${g} 自己的资料`));
     if (kdir !== KNOWLEDGE_DIR) out.push(...readMd(join(KNOWLEDGE_DIR, 'groups'), `${g}.md`, `群 ${g} 自己的资料`));
   }
+  /* ⚠️⚠️⚠️ 2026-12-04 13:35 —— **别的群里的「群友画像」也要能翻到**
+   *   （用户：「只能翻到聊天记录，还是不能想起来对他的总结」）
+   *   现场：`mmmawa` 的总结（「爱喵喵喵地冒泡」）写在 `groups/200000001.md` 里，
+   *   而当前群是 `200000007` ⇒ 上面 ② 只读本群 ⇒ **翻不到对他的总结** ✗
+   *   ⇒ 把**其他群文件的「群友段」**也加进来（**只要群友那几行**，
+   *     群里的「大事」不跨群 —— 那是"串群"的来源 ✗）。
+   *   ⚠️ 只在 `scope` 含 memory 时才走到这里，聊天原文那条路不受影响 ✓ */
+  try {
+    const gdir = kdir !== KNOWLEDGE_DIR ? join(kdir, 'groups') : join(KNOWLEDGE_DIR, 'groups');
+    for (const f of readdirSync(gdir)) {
+      if (!/^\d+\.md$/.test(f)) continue;
+      if (f === `${g}.md`) continue;
+      let txt = '';
+      try {
+        txt = readFileSync(join(gdir, f), 'utf8');
+      } catch {
+        continue;
+      }
+      const 名 = f.replace(/\.md$/, '');
+      /* 只抽「群友」那几行：自动区 `- 名字：描述 <!--u:QQ-->` + 手写表格 `| **名字** | 描述 |` */
+      const 行 = [];
+      for (const m of txt.matchAll(/^\s*[-*]\s*([^：:\n]{1,30})[：:]\s*([^\n]*?)\s*<!--u:\d+-->/gm)) {
+        const d = m[2].replace(/<!--.*?-->/g, '').trim();
+        if (m[1].trim() && d) 行.push(`- ${m[1].trim()}：${d}`);
+      }
+      for (const m of txt.matchAll(/^\|\s*\*\*([^*|\n]{1,30})\*\*\s*\|\s*([^|\n]{4,})\|/gm)) {
+        const d = m[2].trim();
+        if (m[1].trim() && d && m[1].trim() !== '群友') 行.push(`- ${m[1].trim()}：${d}`);
+      }
+      if (行.length) out.push({ source: `别的群 ${名} 里的群友`, text: 行.join('\n') });
+    }
+  } catch {
+    /* 读不到就算了 */
+  }
   // ③ 她的日记（最近 7 篇 —— 她自己写的，"翻记忆"应该翻得到）
   try {
     const ddir = join(kdir, 'diary');
@@ -95,10 +129,14 @@ function ago(ms) {
  *   `scope`：'memory'（默认，记忆文件）| 'chat'（聊天原文）| 'all'
  * @returns {{ok:boolean, items?:Array, text?:string, reason?:string}}
  */
-export function findMemory({ q, gid = '', scope = 'memory' } = {}) {
+export function findMemory({ q, gid = '', scope = 'all' } = {}) {
   const key = String(q ?? '').trim();
   if (!key) return { ok: false, reason: '没说找什么' };
-  const sc = ['memory', 'chat', 'all'].includes(String(scope)) ? String(scope) : 'memory';
+  /* ⚠️ 2026-12-04 13:07：默认从 `'memory'` 改成 `'all'` ——
+   *   实测 `scope='memory'` 对 `mmmawa` 是 **0 条**（群资料里只有 200000001 有他，
+   *   而当前群是 200000007），只有把聊天原文也搜了才翻得到那 3 条。
+   *   「翻记忆」这个工具的本意就是"翻旧账"，只翻文件等于白给 ✗ */
+  const sc = ['memory', 'chat', 'all'].includes(String(scope)) ? String(scope) : 'all';
   const needle = key.toLowerCase();
   const items = [];
 
@@ -139,11 +177,25 @@ export function findMemory({ q, gid = '', scope = 'memory' } = {}) {
   }
   if (items.length < MAX && (sc === 'chat' || sc === 'all')) {
     try {
-      const h = getHistory(`group:${String(gid ?? '')}`, { rounds: 200 }) ?? [];
+      /* ⚠️⚠️⚠️ 2026-12-04 12:40 —— **这里必须绕开历史窗口**（用户：「还是说不记得」）。
+       *   现场：<主人> 问「还记得mmmawa吗」，她调「翻记忆」只翻到 **1 条**，
+       *   而且那条就是**刚刚他自己问的那句** ⇒ 等于什么都没翻到 ✗
+       *   真因：`getHistory()` 现在只回**最近 `historyMaxChars`（10,000 字）**那一段，
+       *   `mmmawa` 那 12 条早被挤出窗口了 ⇒ 而「翻记忆」这个工具的**本意就是翻旧账**
+       *   （「上次谁说的 X」），拿被截断的窗口去翻等于白翻 ✗
+       *   ⇒ 这里**显式传一个极大的 maxChars**，让它把**整个会话的历史**都拿出来搜 ✓
+       *   ⚠️ 只影响这个工具（按需调用、一次），不影响主对话的窗口，也不影响缓存 ✓ */
+      const h = getHistory(`group:${String(gid ?? '')}`, { rounds: 200, maxChars: 100000000 }) ?? [];
       let taken = 0;
       for (const t of h) {
         if (taken >= PER_SOURCE) break;
-        const s = String(t ?? '');
+        /* ⚠️⚠️⚠️ 2026-12-04 13:00 —— **这里原来写的是 `String(t)`，而 `h` 的元素是
+         *   `{ role, content }` 对象** ⇒ 全变成 `"[object Object]"` ⇒ `includes(needle)`
+         *   永远 false ⇒ **会话历史一条都翻不到** ✗✗
+         *   现场：<主人> 问「还记得mmmawa吗」，她调「翻记忆」只翻到 1 条（就是刚问的那句），
+         *   而底层 `getHistory` 明明能拿到 148 条、其中 11 条含 mmmawa ✓
+         *   ⇒ 取 `t.content` 才是正文。 */
+        const s = String(t?.content ?? t ?? '');
         if (!s.toLowerCase().includes(needle)) continue;
         const cut = excerpt(s, key) || s.slice(0, CLIP);
         items.push({ source: '以前的对话', when: '', text: cut });

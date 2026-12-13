@@ -49,6 +49,8 @@ import * as friend from './friend.js';
 //    「是好友就回他」那条判据靠它（默认开，见 config 的 trigger.allowFriendsPrivate）
 import * as privateWork from './private-work.js';
 import * as remind from './remind.js';
+// 👀 事件触发（2026-12-08：「等服务器有人上线就放歌」这类**条件**触发，和定时提醒分开）
+import * as watchMod from './watch.js';
 // ⚠️ 待发箱（2026-09-15 要求：没发出去的，通道正常之后自动补发）
 import * as outbox from './outbox.js';
 import * as memoryCompact from './memory-compact.js';
@@ -397,6 +399,26 @@ function connectForward() {
     stopHeartbeat();
     hbFails = 0;
     hbTimer = setInterval(async () => {
+      /* ALREADY_PATCHED_WAKE_CATCHUP —— 2026-12-02：**电脑睡过就重新补一次**
+       *   现场：21:28 休眠 → 23:12 醒，中间 1h44m，期间漏的消息一条都没补回来
+       *   （`catchUpDone` 每进程只补一次 + 窗口只有 10 分钟）✗
+       *   ⇒ 心跳本该每 HB_MS 跑一次；间隔超过 5 分钟 = 定时器被冻住过 = 电脑睡了。
+       *     这时清掉 `catchUpDone`、把睡时时长记在 `bot.__wakeGapMs`，让补看放宽窗口 ✓ */
+      {
+        const __now = Date.now();
+        const __gap = __now - (globalThis.__lastHbAt ?? __now);
+        globalThis.__lastHbAt = __now;
+        if (__gap > 5 * 60 * 1000) {
+          log.warn(
+            `[休眠] 心跳断了 ${Math.round(__gap / 60000)} 分钟（电脑睡过）⇒ 重新补看漏掉的消息`,
+          );
+          try {
+            bot.catchUpDone = false;
+            bot.__wakeGapMs = __gap;
+            bot.catchUpMissed({ onDemand: true }).catch(() => {});
+          } catch {}
+        }
+      }
       if (hbBusy || ws.readyState !== WebSocket.OPEN) return;
       hbBusy = true;
       try {
@@ -1159,8 +1181,8 @@ if (config.memeWiki?.autoSync !== false) {
     } catch (e) {
       log.debug(`[梗库] 定时同步出错：${e.message}`);
     }
-  }, 6 * 60 * 60 * 1000).unref();
-  log.info('梗库：每 6 小时看一次，满 7 天且在观察窗口内就后台同步一次 ✓');
+  }, 20 * 60 * 1000).unref();
+  log.info('梗库：每 20 分钟看一次，满 7 天就后台同步一次（不占模型，不受观察窗口管）✓');
 }
 
 /* ⚠️⚠️ 2026-11-23 加：**定时重启本地模型**（用户：「做」）——
@@ -1177,8 +1199,16 @@ if (config.memeWiki?.autoSync !== false) {
  *   ⚠️ 代价比想象中小：`warmup()` 现在拿**真实 system dump** 预热
  *      ⇒ 重启后第一轮就有 **93%**（实测），不是"重启就吃一次 15 秒冷启动" ✓
  *   ⚠️ **只让主号干**：三个号各一个进程，都挂就会互相 kill 模型 ✗
- *   ⚠️ 关掉：`config.yml` 里写 `localModel: { autoRestart: false }` ✓ */
-if (config.localModel?.autoRestart !== false && String(config.botQQ ?? '') === '10000002') {
+ *   ⚠️ 关掉：`config.yml` 里写 `localModel: { autoRestart: false }` ✓
+ *   ⚠️⚠️ 2026-12-09：**引擎是 Strata 时整段跳过** —— 那套"每 90 分钟重启"是为了治
+ *      llama-server 的 KV checkpoint 退化（重启前 0%、重启后回到 96.5%）。
+ *      Strata 的上下文/专家缓存是另一套机制，而且它每次启动要读 **19 GB 权重**、
+ *      还要把 16 GB 专家装进 RAM，实测 **40~90 秒**才 ready ⇒ 每 90 分钟来一次纯属折磨 ✗ */
+if (
+  config.localModel?.autoRestart !== false &&
+  String(config.llm?.local?.engine ?? 'strata').trim() !== 'strata' &&
+  String(config.botQQ ?? '') === '10000002'
+) {
   const everyMin = Math.max(30, Number(config.localModel?.restartEveryMin) || 90);
   log.info(`[模型] 定时重启：每 ${everyMin} 分钟一次（防 KV checkpoint 退化，只重启模型不碰 bot）`);
   setInterval(async () => {
@@ -2186,6 +2216,88 @@ if (config.remind?.enable !== false) {
   log.info(
     `定时提醒：每 ${Math.round(every / 1000)} 秒查一次` +
       `${rst.pending ? `，重启前挂着的还有 ${rst.pending} 条（不会丢）` : ''}`,
+  );
+}
+
+/* 👀 **事件触发**（2026-12-08 用户要求：「**这种触发事件应该自动生成一个服务器有人的触发器而不是定时**」）
+ *
+ *   现场：<主人> 说「**当有人上浮时就开始放**」，她用 `set_reminder` 排了个 02:00 的提醒
+ *   「看一眼服务器有没有人，有就放《歌唱祖国》」⇒ 那是**定时去碰运气**：
+ *   人 01:40 上线她不知道，人 03:00 上线她也早过了 ✗
+ *
+ *   ⇒ 这里是**条件触发**：每 30 秒看一眼在线人数，**0 → 有人**的那一刻才叫她。
+ *   ⚠️ 触发之后**不替她执行动作** —— 构造一条和"到点任务"同款的对象交给
+ *      `bot.runDueTask()`，由她自己判断、自己调面板去做（她保留控制权）✓
+ *   ⚠️ 和"定时提醒"是**两条独立的路**：那个按时间，这个按条件，互不影响。
+ */
+if (config.watch?.enable !== false) {
+  const every = Math.max(20000, Number(config.watch?.checkIntervalMs) || 30000);
+  const probe = async () => {
+    const br = config.mcBridge;
+    if (!br?.host) return null;
+    /* ⚠️⚠️ 2026-12-13 修（`server_up` 能不能用全看这里）——
+     *   服务器**离线时桥接根本连不上** ⇒ 原来会 throw ⇒ `check()` 里 `cur = null` 跳过 ⇒
+     *   **永远观察不到"离线"这个状态** ⇒ `server_up` 永远触发不了 ✗
+     *   ⇒ 连不上就当成"离线（0 人）"返回，别抛 ✓
+     *   （代价：桥接自己坏掉时也会被当成"服务器离线"——但那条路本来就要重连，可接受）*/
+    try {
+      const { makeBridge } = await import('./mc-bridge.js');
+      const p = await makeBridge(br).ping();
+      const players = p.players ?? [];
+      return {
+        count: players.length,
+        online: p.serverOnline !== false,
+        names: players.map((pl) => String(pl.name ?? '')),
+      };
+    } catch {
+      return { count: 0, online: false, names: [] };
+    }
+  };
+  const tick = async () => {
+    try { watchMod.sweep(); } catch (e) { log.warn(`[事件] 清理失败：${e.message}`); }
+    let hits = [];
+    try {
+      hits = await watchMod.check(probe);
+    } catch (e) {
+      log.warn(`[事件] 检查失败（这轮跳过）：${e.message}`);
+      return;
+    }
+    for (const it of hits) {
+      log.info(`[事件] 条件成立（${it.condition}，群 ${it.groupId || '私聊'}）：${String(it.what).slice(0, 50)}`);
+      /* ⚠️⚠️ 2026-12-13 修：原来这里只分了"有人上线 / 人都走光"两种 ⇒
+       *   `server_up` 会被说成「服务器刚才**人都走光了**」（完全反了）✗
+       *   现在按 condition 逐个给准确的说法 ✓ */
+      const 发生了什么 = it.condition === 'player_online' ? '服务器刚才**有人上线**了'
+        : it.condition === 'all_offline' ? '服务器刚才**人都走光了**'
+          : it.condition === 'player_join' ? `**${it.target ?? '那个人'}** 刚才上线了`
+            : it.condition === 'server_up' ? '服务器刚才**开起来了、能连上了**'
+              : it.condition === 'server_down' ? '服务器刚才**关掉了**'
+                : '条件成立了';
+      try {
+        // ⚠️ mention:false = 让她像普通群友那样开口，别写成"XX，有新动静了"那种汇报腔
+        await bot.runDueTask({
+          /* ⚠️ 2026-12-13：带来源标记 —— `runDueTask` 按它打不同日志前缀
+           *   （否则"条件触发"和"到点提醒"在日志里一模一样，看着像定时任务 ✗）*/
+          kind: 'probe',
+          groupId: it.groupId,
+          what: `${it.what}\n\n（⚠️ 这是**条件触发**：${发生了什么}。`
+            + '按你之前答应过的去做，用你自己的话跟大家说一句就行）',
+          by: it.by,
+          byName: it.byName,
+          mention: false,
+        });
+        watchMod.markFired(it.id);
+      } catch (e) {
+        log.warn(`[事件] 触发后没做成（下轮再试）：${e.message}`);
+      }
+    }
+  };
+  setInterval(tick, every).unref();
+  setTimeout(tick, 25 * 1000).unref();
+  const ws = watchMod.status();
+  log.info(
+    `事件触发：每 ${Math.round(every / 1000)} 秒看一次在线人数` +
+      `${ws.live ? `，现在挂着 ${ws.live} 条条件` : ''}`,
   );
 }
 

@@ -1117,7 +1117,21 @@ async function* streamChatRaw(messages, outerSignal, opts = {}) {
    *   ⇒ 输出给 2000 就稳（她本来就只回几十个字，思考预算 200）✓ */
   try {
     const isLocal = /127\.0\.0\.1|localhost|0\.0\.0\.0/i.test(String(llm.baseURL ?? ''));
-    if (isLocal && isLiteActive()) maxTokens = Math.min(maxTokens, 2000);
+    /* ⚠️⚠️ 2026-12-10 修（用户：「为什么最近的总结都被截断了」）——
+     *   上面那个 2000 的帽子是 llama.cpp 时代按 `-c 40960` 算的，而且它**恒生效**：
+     *   `isLiteActive()` 在 `lite.forceAll`（默认开）下永远返回 true，
+     *   调用方传的 `noLite: true` 只影响选哪家 provider、绕不开这一行 ✗
+     *   ⇒ 观察总结（要 maxTokens 7000 + 思考 3000）实际只拿到 2000，
+     *     思考吃掉 1505、正文只剩 ~490 ⇒ 只写完「群友」一节就断，
+     *     缺「大事 / 值得记住 / 口癖」三节；**而截断又会让下次再补 → 内容重复**。
+     *
+     *   现在按调用方的意图分两档：
+     *     · 主聊天（要 ≤2000）⇒ 维持 2000，省上下文、省时间
+     *     · 明确要长输出的（观察总结等 maxTokens > 2000）⇒ 放到 6000
+     *   为什么是 6000：当前 prompt 约 5.3 万 + 6000 ≈ 5.9 万 < 65536，仍然安全；
+     *   再大就可能撞 `--max-context`，那时引擎会从前面截 prompt ⇒ 缓存归零 ✗ */
+    const want = Number(opts.maxTokens) > 0 ? Number(opts.maxTokens) : 0;
+    maxTokens = Math.min(maxTokens, want > 2000 ? 6000 : 2000);
   } catch {}
 
   // ⚠️⚠️ 2026-09-13 修：**超时要跟着 token 预算放大**。
@@ -1305,6 +1319,70 @@ async function* streamChatRaw(messages, outerSignal, opts = {}) {
     }
   } catch {}
 
+  /* ⚠️⚠️ 2026-12-03 19:52：**缓存断点诊断**（重新加 —— 之前那份被 Set-Content 写坏、从 git 恢复了）
+   *   现场（19:45）：两轮 sys 落盘逐字符比 **100% 相同**（157830/a2db82dc），
+   *   可服务端 `cached` 只有 93,056（78.7%）；而**同一轮第二次**能 117,632（99.4%）✗
+   *   ⇒ 光看"指纹变没变"不够，得知道**从第几个字开始不同、不同在哪**。
+   *   ⇒ 每次主请求算一次和上次的公共前缀，把断点前后各 130 字打出来。
+   *   ⚠️ 用 `globalThis` 存上次的原文，省得再加模块级变量（今天已经为这个把文件写坏过一次）。
+   *   ⚠️ 2026-12-03 22:08：**这条闸放开了**（原来只 `>= 20`）——
+   *     speak-judge 是 `msgs=2`、命中只有 39.5%，一天 ¥1.0（占四分之一），
+   *     而它永远进不来 ⇒ 查不了。现在**所有请求都记**，按尺寸分 key 各存一份上次。
+   *     ⚠️ 查完记得把这行改回去（日志会变多）。 */
+  try {
+    if (Array.isArray(sendMessages) && sendMessages.length >= 1) {
+      const 指纹 = (s) => {
+        let h = 2166136261;
+        const t = String(s ?? '');
+        for (let i = 0; i < t.length; i++) {
+          h ^= t.charCodeAt(i);
+          h = Math.imul(h, 16777619) >>> 0;
+        }
+        return h.toString(16).padStart(8, '0');
+      };
+      const sys = String(sendMessages[0]?.content ?? '');
+      const 尾 = String(sendMessages[sendMessages.length - 1]?.content ?? '');
+      const tjson = JSON.stringify(opts?.tools ?? null);
+      /* ⚠️ 2026-12-03 22:06：**小请求也记**（`msgs=2` 的 speak-judge 命中只有 39.5%，
+       *   要查它到底是 system 变了还是 user 变了 —— 只对 msgs>=20 打印的话永远看不到它）✗
+       *   ⇒ 按"尺寸"分两个 key 各存一份上次，互不干扰；日志前缀用小=避免和主请求混在一起 ✓ */
+      const _key = sendMessages.length >= 20 ? 'main' : 'small';
+      const _上次 = globalThis.__lastSysByKey?.[_key];
+      let 断点行 = '';
+      if (typeof _上次 === 'string' && _上次) {
+        let p = 0;
+        while (p < sys.length && p < _上次.length && sys[p] === _上次[p]) p++;
+        const 短 = Math.max(1, Math.min(sys.length, _上次.length));
+        if (p < 短) {
+          断点行 =
+            `\n[缓存断点·${_key}] 公共前缀 ${p}/${短} 字（${((p / 短) * 100).toFixed(1)}%）` +
+            `｜这次那里: ${JSON.stringify(sys.slice(p, p + 120))}` +
+            `｜上次那里: ${JSON.stringify(_上次.slice(p, p + 120))}`;
+        } else {
+          断点行 = `\n[缓存断点·${_key}] 与上次 100% 相同（${短} 字）⇒ 命中率低就不是内容的问题`;
+        }
+      }
+      globalThis.__lastSysByKey ??= {};
+      globalThis.__lastSysByKey[_key] = sys;
+      globalThis.__lastMainSys = sys;
+      log.info(
+        `[缓存诊断] msgs=${sendMessages.length} sys=${sys.length}/${指纹(sys)} ` +
+          `tail=${尾.length}/${指纹(尾)} tools=${tjson.length}/${指纹(tjson)}` +
+          断点行,
+      );
+      /* 实发 system 落两份（`.prev` = 上一次），给事后逐字符比用 */
+      try {
+        const { writeFileSync, copyFileSync, existsSync } = await import('node:fs');
+        const { join } = await import('node:path');
+        const f = join(process.cwd(), 'logs', '_sentsys.json');
+        try {
+          if (existsSync(f)) copyFileSync(f, join(process.cwd(), 'logs', '_sentsys.prev.json'));
+        } catch {}
+        writeFileSync(f, JSON.stringify({ at: new Date().toISOString(), sys, tools: opts?.tools ?? null, n: sendMessages.length }), 'utf8');
+      } catch {}
+    }
+  } catch {}
+
   /* ⚠️ 2026-11-23 纯测量：请求发出时刻（用来算"首字延迟"） */
   const __reqT0 = Date.now();
 
@@ -1381,6 +1459,23 @@ async function* streamChatRaw(messages, outerSignal, opts = {}) {
               const b = Number(config.llm?.thinkingBudget ?? 3000);
               return Number.isFinite(b) && b > 0 ? { thinking: { type: 'enabled', budget_tokens: b } } : {};
             })()),
+        /* ⚠️ 2026-12-09 加：**本地端点（Strata）不认 `thinking` 字段，只认 `reasoning_effort`** ——
+         *   实测（同一个 9.11 vs 9.9 的题、max_tokens 300）：
+         *     · 什么都不传            ⇒ reasoning 0 字符
+         *     · `thinking:{type:'enabled',budget_tokens:3000}` ⇒ **0 字符**（静默忽略 ✗）
+         *     · `chat_template_kwargs:{enable_thinking:true}`  ⇒ 348 字符（llama.cpp 的路子）
+         *     · **`reasoning_effort`** ⇒ none/low/medium/high = **0 / 129 / 280 / 389 字符** ✓
+         *   ⇒ 本地端点改成把 `thinkingBudget` **映射**成 reasoning_effort；
+         *     显式要求关思考的调用方（judge / phrase / 识图，它们传 `{type:'disabled'}`）照样关 ✓
+         *   ⚠️ 只对**本地**端点生效 —— 云端（DeepSeek / 中转）继续用 `thinking`，不动 ✓ */
+        ...(/127\.0\.0\.1|localhost|0\.0\.0\.0/i.test(String(useBase ?? ''))
+          ? (() => {
+              if (opts.thinking?.type === 'disabled') return { reasoning_effort: 'none' };
+              const b = Number(config.llm?.thinkingBudget ?? 3000);
+              if (!Number.isFinite(b) || b <= 0) return { reasoning_effort: 'none' };
+              return { reasoning_effort: b >= 4000 ? 'high' : b >= 1500 ? 'medium' : 'low' };
+            })()
+          : {}),
         /* ⚠️⚠️ 2026-11-19 加：**标准 function calling**（不再让她写 `[工具:xxx]` 暗号）
          *
          * 为什么（用户原话：「**就算是云端模型写暗号一样会有问题，还是 function calling 更好**」）：

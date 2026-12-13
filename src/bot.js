@@ -61,7 +61,7 @@ export function lowTiersOf(model) {
   return [...new Set(out)].filter((x) => x && x !== s);
 }
 
-import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, appendFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { log } from './log.js';
 // ⚠️ 2026-10-22：群聊里的**语音发言**（她自己标 `[语音]…[/语音]`，代码只认这个字面）
@@ -1613,7 +1613,30 @@ function liteHistory(key) {
           ? ` ｜ 字数 ${picked.reduce((a, m) => a + String(m?.content ?? '').length, 0)} / 上限 ${MAXC}`
           : ''),
     );
-    return picked.map((m) => {
+    /* ⚠️⚠️⚠️ 2026-12-07 加：**跨天要标出来**。
+     *   现场（用户：「还是有很多地方完全没有时间提示，老是把以前的事当作今天发生的」）：
+     *   她回「你都睡进车厂了」「他今天问的那些问题」—— 那些是**昨天 / 星期六**的 ✗
+     *   根因：messages 里只有纯正文，没有日期 ⇒ 旧的被当刚发生的 ✗
+     *   ⇒ **只在天数变化处插一条分隔**，不逐条加时间戳：
+     *     逐条加会让模型学着自己也在正文里写时间前缀 —— 跟当年 `你：` 那个雪球是同一个病 ✗
+     *   ⚠️ 分隔行用**绝对日期**（12月5日），不写"昨天"⇒ 文本固定，不动前缀缓存 ✓
+     *   ⚠️ 旧记录没有 at（2026-12-07 之前存的）⇒ 不加分隔，也不瞎编时间 ✓ */
+    const dated = [];
+    let lastDay = '';
+    for (const m of picked) {
+      const t0 = Number(m?.at);
+      const d = t0 > 0 ? new Date(t0) : null;
+      const day = d ? d.getMonth() + 1 + '月' + d.getDate() + '日' : '';
+      if (day && day !== lastDay) {
+        dated.push({ __dayMark: day });
+        lastDay = day;
+      }
+      dated.push(m);
+    }
+    return dated.map((m) => {
+      if (m?.__dayMark) {
+        return { role: 'user', content: '—— 下面是「' + m.__dayMark + '」的对话 ——' };
+      }
       const raw = String(m?.content ?? '');
       // 去掉 `XX刚发来的消息：「…」` 这种包装（lite 的 user 内容本来就只给原话）
       const content = raw
@@ -1742,7 +1765,18 @@ export function stripToolCalls(text) {
  */
 const COMMON_TOOLS = new Set([
   '查服务器',
-  'MC行动',
+  /* ⚠️⚠️ 2026-12-04 换路（用户：「读的都接，旧的没必要了，容易调用错」「建筑先不接，
+   *   只接服务器的基本管理命令，比如踢人、调时间」）——
+   *   旧的 `MC行动` 走的是**游戏内客户端桥**（inbox/outbox 文件交换、限地块、256 块、8 种材料），
+   *   而且参数是 `building` 那套部件数组，模型经常把这套跟"查服务器"混着调 ✗
+   *   ⇒ 现在直接打服务端 HTTP：`看服务器` 只读、`管服务器` 走控制台命令（白名单）✓ */
+  '看服务器',
+  '管服务器',
+  /* ⚠️⚠️ 2026-12-05 加（用户：「可以套工具吗，只做一个入口工具，调到这个入口工具再交给子代理
+   *   调用 MSLX 工具」「这些操作只能群管理员能够命令」）——
+   *   面板有 53 个工具，Saki 跑小模型挑不动（挑错就是启错服/踢错人）⇒
+   *   她只拿一个 `管MC面板`，把大白话交给 `src/mslx-agent.js` 那个子代理去挑去填 ✓ */
+  '管MC面板',
   '不接',
   '翻记忆',
   '花了多少',
@@ -1886,6 +1920,12 @@ function looksLikeImageTask(task) {
   if (!/(找|搜|弄|来|发|给|扒|挑|下载|收集|翻)/.test(s)) return false;
   // ③ 文档 / 代码类的活**不算**（那是「动这一单」的地盘）
   if (/(ppt|pptx|文档|论文|报告|表格|代码|脚本|简历|作业)/i.test(s)) return false;
+  /* ⚠️⚠️ 2026-12-02 加（现场：两次都把「做一段火箭发射的动画短片，导出为 mp4」判成"要图"）——
+   *   ① 的「画面」和 ② 的「发」都命中了（「画面要包含」「发射」里的"发"），于是走了搜图管线，
+   *   拿一句动画描述去搜图，**动画任务压根没启动** ✗
+   *   ⇒ 带这些**强视频**字样的活一律不算搜图（那是「动这一单」的活）。
+   *   ⚠️ 只认强视频词：找一张「动画截图」这种**仍然是要图**，别拿"动画"两个字挡 ✗ */
+  if (/(mp4|视频文件|短视频|动画短片|导出为|渲染成|成片|逐帧|帧动画)/i.test(s)) return false;
   return true;
 }
 
@@ -2037,6 +2077,88 @@ export function stripAiSoftness(text) {
     log.info(`[去AI味] 「${s.replace(/\s+/g, ' ').slice(0, 50)}」→「${out.replace(/\s+/g, ' ').slice(0, 50)}」`);
   }
   return out;
+}
+
+/**
+ * 跨群群友画像（2026-12-04 加）。
+ *
+ * ## 为什么需要
+ * `knowledge/groups/<群号>.md` 是**按群隔离**的：同一个人在 A 群被总结出的画像，
+ * B 群看不到。实测现场（群 200000007，2026-12-04 11:40）：
+ *   `@Saki 你还记得我不喵` → 她回「……mmmawa 啊」「想不起来，之前真没聊过吧？」
+ * 而 `mmmawa`（QQ 10000013）的画像明明写在 `groups/200000001.md` 里 ✗
+ * `state/people.json` 只记「谁在哪些群出现过」，**没有画像内容**。
+ *
+ * ## 做法
+ * **只在"当前这句 / 最近群聊真的提到这个人"时**，才去别的群文件里把他的画像捞过来，
+ * 并且**明说"这个人不在本群"** —— 不能像降级读共享记忆那样把人名当本群的人（那是"串群"的来源）✗
+ * 🚫 不主动全量注入（那会把别的群的人塞进这个群的上下文，还会白占额度/掉缓存）。
+ *
+ * @param {string} selfGid 当前群号（要排除掉它自己的文件）
+ * @param {string} probe 当前这句话 + 最近群聊文本（用来判断"提到没提到"）
+ * @param {string} selfNames 本群头像区里已有的名字（已有就不再补）
+ * @returns {string} 拼好的那一段（没有就空串）
+ */
+export function crossGroupPeople(selfGid, probe, selfNames = '') {
+  const 探 = String(probe ?? '');
+  if (!探 || !selfGid) return '';
+  /* 30 秒缓存：拼提示词很频繁，而群资料文件几分钟才变一次 */
+  const now = Date.now();
+  const cache = (globalThis.__gpeople ??= {});
+  let 全表 = cache.map;
+  if (!全表 || now - (cache.at ?? 0) > 30000) {
+    全表 = [];
+    try {
+      const dir = join(KNOWLEDGE_DIR, 'groups');
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith('.md')) continue;
+        const gid = f.slice(0, -3);
+        if (gid === String(selfGid)) continue;
+        let txt = '';
+        try {
+          txt = readFileSync(join(dir, f), 'utf8');
+        } catch {
+          continue;
+        }
+        /* 自动区条目：`- 名字：描述 <!--u:QQ-->` —— QQ 标记是可靠的去重键 */
+        for (const m of txt.matchAll(/^\s*[-*]\s*([^：:\n]{1,30})[：:]\s*([^\n]*?)\s*<!--u:(\d+)-->/gm)) {
+          const 名 = m[1].trim();
+          const desc = m[2].replace(/<!--.*?-->/g, '').trim();
+          if (名 && desc) 全表.push({ 名, desc, qq: m[3] });
+        }
+        /* 手写表格：`| **名字** | 描述 |`（200000001.md 那种），没有 QQ 标记 ⇒ 按名字认 */
+        for (const m of txt.matchAll(/^\|\s*\*\*([^*|\n]{1,30})\*\*\s*\|\s*([^|\n]{4,})\|/gm)) {
+          const 名 = m[1].trim();
+          const desc = m[2].trim();
+          if (名 && desc && !/^群友$/.test(名)) 全表.push({ 名, desc, qq: '' });
+        }
+      }
+    } catch {}
+    cache.map = 全表;
+    cache.at = now;
+  }
+  /* 只捞"这句话里真的出现了名字"的人，且本群没有 */
+  const 已有 = String(selfNames ?? '');
+  const out = [];
+  const seen = new Set();
+  for (const p of 全表) {
+    if (seen.has(p.名) || 已有.includes(p.名)) continue;
+    if (!探.includes(p.名)) continue;
+    seen.add(p.名);
+    out.push(`- ${p.名}：${p.desc.slice(0, 200)}`);
+    if (out.length >= 4) break;
+  }
+  /* ⚠️ 临时诊断（查完删）：为什么没捞到 */
+  try {
+    log.info(`[跨群补人] self=${selfGid} 表=${全表.length} 命中=${out.length} probe=${探.length}字`);
+  } catch {}
+  if (!out.length) return '';
+  return [
+    '',
+    '## 你以前在**别的群**见过这个人（**别当成这个群发生的事**）',
+    ...out,
+    '⚠️ **他不在这个群** —— 只把上面当"这人是谁"用，🚫 别拿来说"咱们之前聊过"、也别把别群的事搬过来。',
+  ].join('\n');
 }
 
 export class Bot {
@@ -2300,13 +2422,24 @@ export class Bot {
       try {
         const txt = String(payload?.raw_message ?? '').trim();
         const gid = String(payload?.group_id ?? '');
+        /* ALREADY_PATCHED_MANUAL_DM —— 2026-12-02（用户：「这是我手动发送的，按道理手动发送不是能进历史吗」）——
+         *   原来这里写死 `message_type === 'group'` ⇒ **私聊里手动发的消息一个字都不记**，
+         *   交回 bot 后对方一提起来她只能装不知道 ✗
+         *   ⇒ 放宽到「群聊 or 私聊」，桶名分别取 `group_id` / `dm:<user_id>` ✓
+         *   ⚠️ 图片/表情包仍然不记（指纹判据复杂，贸然记会重复）—— 这次只放开文字。 */
+        const _mt = String(payload?.message_type ?? '');
+        const _bucket =
+          _mt === 'group'
+            ? String(payload?.group_id ?? '')
+            : _mt === 'private'
+              ? `dm:${String(payload?.user_id ?? '')}`
+              : '';
         if (
           payload?.post_type === 'message_sent' &&
-          payload?.message_type === 'group' &&
-          gid &&
+          _bucket &&
           txt
         ) {
-          const mine = recent.lastBotLines(gid, { n: 20, uids: [] }) ?? [];
+          const mine = recent.lastBotLines(_bucket, { n: 20, uids: [] }) ?? [];
           const dup = mine.some((x) => {
             const s = String(x ?? '').trim();
             if (!s) return false;
@@ -2316,7 +2449,7 @@ export class Bot {
           });
           if (!dup) {
             recent.rememberBot(payload, txt);
-            log.info(`[手动接管·记上下文] 群${gid}：${txt.slice(0, 24)}`);
+            log.info(`[手动接管·记上下文] ${_mt === 'group' ? `群${_bucket}` : `私聊${String(payload?.user_id ?? '')}`}：${txt.slice(0, 24)}`);
           }
         }
       } catch (e) {
@@ -2549,20 +2682,13 @@ export class Bot {
       return;
     }
 
-    // ⚠️⚠️ 2026-10-05 加（用户要求）：「@机器人 + **自然语言**说『忘记刚才那个』
-    //    就撤回她刚记下的那条 —— **区别于 / 的命令**」。
-    //    ⇒ 放在和 `/剧情` 那一批**同一个位置**：指令要在进聊天上下文之前处理掉，
-    //      也不能被"要不要接话"那套判定挡住（她是**必须**回这条的）。
-    //    ⚠️ 2026-10-13：这个方法现在是 **async**（命中关键词后要再问模型一次是否真是指令，
-    //      见 `judgeMemoryCommand`）⇒ 这里必须 `await`，否则 Promise 恒为真值、
-    //      每条群消息都会被当成"撤回指令"吞掉 ✗
-    if (
-      payload.message_type === 'group' &&
-      !cmdSenderIsBot &&
-      (await this.tryForgetMemory(payload, msg.toSegments(payload.message)))
-    ) {
-      return;
-    }
+    /* ⚠️⚠️⚠️ 2026-11-30 **`tryForgetMemory` 这条旧通道删掉了**（用户：「忘掉没有成功
+     *   调用到记笔记工具去忘记，而且还有旧通道没删干净」）——
+     *   它从正文里捞「忘 / 那个」，命中就**吞掉整条消息**并回一句回执 ⇒
+     *   她压根走不到「记笔记」工具 ✗
+     *   ⇒ 记忆只有一个入口：模型自己调 `记笔记`（删除 = 内容只写「删掉」）✓
+     *   ⚠️ 方法体 `tryForgetMemory()` 还在（没人调了），下次清理时连它一起删。 */
+
     // ⚠️⚠️ 2026-10-14 加：**人工接管**（用户在用手上这个 QQ）——
     //    这时候：**照常落盘、一条都不回**（连 @ 她、私聊、命令都不回，
     //    也**不给 agent 派活** —— 所以这一道必须挡在 `agentBridge` **前面**）。
@@ -2670,7 +2796,7 @@ export class Bot {
      *   过后有人问「你对上面那个聊天记录怎么看」，她只看到 `[合并转发]` 四个字，
      *   只能瞎编（要么干脆不参考）✗
      *   ⇒ 收到就**异步展开并记缓存**（不阻塞收消息）；后面任何问句都能命中这份缓存 ✓
-     *   ⚠️ 两条路都吃：全量的 `_tailDyn.push(forwardText)` 和 lite 的 `forward:` 参数
+     *   ⚠️ 两条路都吃：全量的 `_tailLoose.push(forwardText)` 和 lite 的 `forward:` 参数
      *      都从 `lastForward` 缓存取，所以改这一处两边一起生效 ✓
      */
     try {
@@ -3842,7 +3968,27 @@ export class Bot {
             return false;
           }
         })();
-        if (chain >= maxChain && !calledMeHere) {
+        /* ⚠️⚠️ 2026-12-03 加**第三个口子：他就是在回我刚才那句话**（真现场）——
+         *   21:17:18 她问 <主人>「你，昨晚几点睡还没答我呢」；21:17:36 他回「比你早」（18 秒后），
+         *   结果被这道闸挡掉：「已经连续接了 2 次话（且不是刚才聊的人），这次不接了」✗
+         *   ⇒ 可他**就是刚才聊的那个人**（`lastBotReplyTo` 就是他）—— 中间有旁人插了两句，
+         *     那道"一对一断了"的判断就把他当成陌生人了 ⇒ 一问一答被切掉 ✗
+         *   ⇒ 判据只用**协议事实**：我上次回复的对象就是他、而且不超过 15 分钟 ⇒ 不算"接陌生人"，
+         *     `maxChain` 不拦（照样还要过 speak-judge，不是无脑接）✓
+         *   ⚠️ 自己再取一次 conv，别依赖上面隔了几百行的 `snap`（这道闸历史上漏过好几次）✓ */
+        const samePersonBack = (() => {
+          try {
+            const c = this.activeConv?.get(key);
+            if (!c) return false;
+            const uidNow = String(event?.user_id ?? '');
+            if (!uidNow || String(c.lastBotReplyTo ?? '') !== uidNow) return false;
+            const at = Number(c.lastBotReplyAt ?? 0);
+            return at > 0 && Date.now() - at <= 15 * 60 * 1000;
+          } catch {
+            return false;
+          }
+        })();
+        if (chain >= maxChain && !calledMeHere && !samePersonBack) {
           /* ⚠️⚠️⚠️ 2026-11-21 加**第二个口子：带文件的消息**（真事故）——
            *
            * 现场（群 200000001，13:13:17）：
@@ -3875,7 +4021,7 @@ export class Bot {
               `[${key}] 连续接了 ${chain} 次话，但**这条带文件**（压缩包/日志）⇒ 破例看一眼`,
             );
           } else {
-            log.info(`[${key}] 已经连续接了 ${chain} 次话（且不是刚才聊的人），这次不接了`);
+            log.info(`[${key}] 已经连续接了 ${chain} 次话，而且这条不是在回我刚才那句（lastBotReplyTo 不是他 / 超过 15 分钟）⇒ 这次不接了`);
             return null;
           }
         }
@@ -4386,6 +4532,13 @@ export class Bot {
      *      代价就是判错人；现在按用户要求换回来 ✓ */
     const context = this.recentContextFor(event, this._textOf(event), {
       maxChars: Number(config.speakJudge?.contextMaxChars ?? 2500),
+      /* ⚠️ 2026-12-02 加（用户：「那就用对齐啊，直接满 30 条再删掉前面 20 条」）——
+       *   **按条数的批量滑窗**：没满 30 条全给（新消息只追加在末尾 ⇒ 前缀不动 ⇒ 缓存命中）；
+       *   满 30 条一次性砍到最近 10 条（一次 miss，之后二十来轮都命中）✓
+       *   ⚠️ 走的是 `recent.js` 里 `capItems` 那条分支（不是逐条滑窗）✓ */
+      capItems: Number(config.speakJudge?.contextCapItems ?? 30),
+      keepItems: Number(config.speakJudge?.contextKeepItems ?? 10),
+      limit: undefined,
     });
 
     let verdict;
@@ -4909,7 +5062,13 @@ export class Bot {
     //    原来这里无条件 `return 0` 会把私聊那条路一起挡掉（而这个号恰恰主要是私聊在用）✗
     if (!groups.length && onlyGroup) return 0;
     const now = Date.now();
-    const WINDOW_MS = 10 * 60 * 1000; // 用户指定：只看 10 分钟内的
+    /* ALREADY_PATCHED_WAKE_WINDOW —— 2026-12-02：
+     *   平时还是 10 分钟（用户指定的）；但**电脑睡醒那一次**要按实际睡了多久放宽，
+     *   否则 1h44m 休眠漏掉的消息永远补不回来 ✗（上限 6 小时，别把昨天的一起捞） */
+    const __wakeGap = Number(this.__wakeGapMs ?? 0);
+    const WINDOW_MS = __wakeGap > 0
+      ? Math.min(6 * 3600 * 1000, __wakeGap + 60 * 1000)
+      : 10 * 60 * 1000;
     const MAX = 3; // 一次最多补这么几条
     // 上线时那一轮：只补"我这次上线之前"的（避免和实时处理撞车）；
     // 被 @ 触发的那一轮：**看到现在为止**（漏掉的往往是上线之后才发生的）
@@ -5797,6 +5956,47 @@ export class Bot {
       log.info(`[发段] ${String(text).trim().length} 字：${String(text).trim().slice(0, 24).replace(/\n/g, ' ')}`);
     }
     text = String(text ?? '').replace(/\[\s*(?:戳一戳|拍一拍)[^\]\n]*\]/g, '');
+    /* ⚠️⚠️⚠️ 2026-12-11 加：**同一个残渣在唯一出口再兜一次**（用户截图那条）。
+     *
+     *   为什么 `splitForSend` 那层剥过了还要再剥：分条会把一段话切成几条，
+     *   `<!--` 和 `-->` **可能落在不同的条里**（现场就是这样：第 1 条结尾是 `<!`、
+     *   第 2 条开头才是 `--sh:nebb…-->`）⇒ 每条独立过正则时**匹配不上完整注释** ✗
+     *
+     *   ⇒ 这里按"残渣形态"补三条：
+     *     · `--sh:xxx-->` 这种**没有左半边**的注释主体
+     *     · 单独成段的 `-->` / `<!` / `<!-`
+     *     · 中转站产物裸链接（`/v1/v1/artifacts/downloads/<hash>`）
+     *   ⚠️ `--sh:` 是我们自己的内部标记样式，中文聊天里不会自然出现 ⇒ 删它安全；
+     *      **普通链接和正文一个字不动** ✓ */
+    text = String(text ?? '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/https?:\/\/[^\s]*\/artifacts\/downloads\/[^\s]*/g, '')
+      .replace(/<?!?--?\s*sh:[A-Za-z0-9_]*(?:\s*--+>?)?/gi, '')
+      .replace(/(^|\n)[ \t]*(?:<!?-*-?|--+>)[ \t]*(?=\n|$)/g, '$1')
+      .replace(/[ \t]*<!?-{0,2}[ \t]*$/gm, '')
+      .trim();
+    /* ⚠️⚠️⚠️ 2026-12-05 加（用户截图：「你是想问**生物那层**，还是**社会那套**」——
+     *   「**为什么连续发了两次那X句式**」）——
+     *
+     *   真因：`detype` / `maskPhone` 只挂在 **`sendChatLike`**（主动说话/剧情/提醒）里，
+     *   而**正常回复那条路（`sendChunk` → 这里）一次都不过** ⇒ 她回话时爱写的
+     *   「生物那层 / 社会那套」原样发出去 ✗（日志能对上：`[分条] 非流式回复 …` 就是这条路）
+     *   ⚠️ 同一个坑的第二层：**手机号打码也没走这条路**（安全）⇒ 一起挪到唯一出口来 ✓
+     *
+     *   ⚠️ 只加 `maskPhone` + `detype`（**幂等**，上面那条路再跑一遍也无害）；
+     *      **不加 `softenDao`** —— 它带 90% 随机替换，两处都跑会把概率叠成 99% ✗ */
+    text = this.maskPhone(tic.detype(text));
+    /* ⚠️⚠️⚠️ 2026-12-12 加（用户截图：她发「**[02:20] 咦，那边没找到还能撤的提醒啊**」）——
+     *
+     *   真因：我给历史加的时间前缀（`[02:20]` / `[昨天 19:41]` / `[较早]`）被她**当成格式抄进正文** ✗
+     *   ⇒ ① 源头已改成「只给 user 加、assistant 不加」；
+     *      ② 这里再加一道**出口剥离**（比提示词可靠，跟 `Hazy→<主人>` 那是同一个思路）——
+     *        每一段的开头要是挂着这种时间戳，直接摘掉，别让群友看到方括号 ✓
+     *   ⚠️ 只剥**行首**：句中真有人写「[02:20]」是正常内容，不碰 ✓ */
+    text = String(text ?? '').replace(
+      /^[ \t]*\[(?:\s*较早|(?:\s*(?:昨天|前天)\s*)?\d{1,2}(?:\/\d{1,2})?\s*\d{1,2}:\d{2}|\s*\d{1,2}:\d{2})\s*\][ \t]*/,
+      '',
+    );
     /* ⚠️ 2026-11-27：**清掉没闭合的括号**。
      *   模型爱写剧本动作（「（目移」「（往后躲」「（笑」），而且经常忘了闭合 ⇒
      *   发到群里就是一条以「（」结尾的怪消息。
@@ -6902,6 +7102,28 @@ export class Bot {
   dropIfSlowGenerating(bkey, st) {
     try {
       if (!this.slowDropOn()) return false;
+      /* ⚠️⚠️⚠️ 2026-12-05 加：**卡死自救**（真事故：群 200000009 静音 45 分钟）——
+       *   现场：15:41:11 进入慢模式之后，那个群**一条都不回了**，直到人工发现。
+       *   15:41:11 那条日志写着「这一轮已经生成了 0 秒」⇒ 那一轮刚开跑就**卡死**了
+       *   （请求 hang / `finally` 没跑到）⇒ `st.running` 永远为 true ⇒
+       *   之后每条消息都进"攒着"分支 → 攒到 3 条又被整批丢掉 → **永远等不到试探轮** ⇒ 死锁 ✗✗
+       *   ⇒ 这一轮已经卡了超过 `stuckMs`（3 分钟）就**当作它死了**：清 running / 解除慢模式 /
+       *     不再丢这条，让它正常触发新的一轮生成 ✓
+       *   ⚠️ 只在这一轮**远超正常耗时**时才动手，慢但活着的轮不受影响（正常一轮几秒到几十秒）✓ */
+      const stuckMs = 3 * 60 * 1000;
+      if (st?.startedAt && Date.now() - Number(st.startedAt) > stuckMs) {
+        const mins = Math.round((Date.now() - Number(st.startedAt)) / 60000);
+        log.warn(
+          `[${bkey}] 上一轮已经卡了 ${mins} 分钟（不是慢，是死了）⇒ 清掉它、解除慢模式，让新消息正常走`
+        );
+        st.running = false;
+        st.startedAt = 0;
+        st.slowMode = false;
+        st._dropLogged = false;
+        st._generating = false;
+        if (Array.isArray(st.items)) st.items.length = 0;
+        return false;
+      }
       // ⚠️⚠️ 2026-10-09 改（用户：「把这个判据改成**超过 3 条消息的个数**，
       //    时间还是没有精确对应到」）：判据从"这一轮生成超过 N 秒"换成"**攒了 N 条**"。
       //    ⚠️ `startedAt` 还留着 —— 但只用来说日志里的"这一轮已经跑了多久"，
@@ -8703,6 +8925,15 @@ export class Bot {
     //    结果当前这句话又出现在上下文里，被模型当成别人说的（真实踩过）。
     const ids = event.message_id !== undefined ? [String(event.message_id)] : [];
     let text = recent.contextText(recent.contextKey(event), currentText, ids, {
+      /* ⚠️ 2026-12-02 加（用户：「加一个程窗口滑动机制，满多少条再丢掉多少条输入」）——
+       *   传了 `limit` ⇒ `contextText` 走**按条数的滑窗**（`stored.slice(-N)`）：
+       *   满了 N 条就丢掉最早的，只保留最近 N 条。
+       *   ⚠️ 说话判断那条路本来没有缓存（每次提示词都不同）⇒ 放弃时间桶对齐没有损失 ✓
+       *   ⚠️ 不传（主聊天那条路）⇒ 照旧走时间桶对齐 + 字数上限，行为不变 ✓ */
+      limit: Number(opts.limit) || undefined,
+      /* 2026-12-02：条数批量滑窗（满 capItems 就砍到 keepItems）—— 说话判断那条路用 */
+      capItems: Number(opts.capItems) || 0,
+      keepItems: Number(opts.keepItems) || 0,
       /* ⚠️ 2026-11-27 加：**字数上限按本地 / 云端分档**（见 config 里 maxCharsFull 那段）——
        *   本地 49,152 已经 91.6%，云端 1M 才 12.1% ⇒ 云端那档可以开到大好几倍。
        *   ⚠️ 这一层只做"最终字数控制"，真正的分段在 `recent.contextText` 里按时间桶对齐 ✓ */
@@ -9262,6 +9493,36 @@ if (b.enable === false) {
         //    「慢模型丢弃积压」那个闸全靠它算"已经生成多久了"（见 `dropIfSlowGenerating`）。
         //    ⚠️ 必须和 `running = true` **同一处**设，否则计时起点跟真实生成对不上。
         st.startedAt = Date.now();
+        /* ⚠️⚠️⚠️ 2026-12-07 加：**硬超时兜底**（第二次真事故，同一个病）——
+         *   现场（群 200000007）：17:49:22「拼提示词 248 ms（179657 字）」之后**再也没有任何日志**，
+         *   之后 17:49:39 / 17:49:44 / 17:51:31 的消息全成了「只有 [收到]」⇒ 卡死，用户在群里 @ 她没反应 ✗
+         *   12-05 那次自救只在 `dropIfSlowGenerating()` 里 ⇒ **只有"新消息进来"才会检查一次**，
+         *   而且必须等到那一刻已经超过 3 分钟；卡死后没人再说话就**永远不检查** ⇒ 永久静音 ✗✗
+         *   ⇒ 这里在**每轮开始生成时就挂一个定时器**：到时候还卡着就强制释放 ✓
+         *   ⚠️ 定时器 `unref()` —— 不能因为它让进程退不出去 ✓
+         *   ⚠️ 释放后原 Promise 可能还挂着，但 `st.running=false` 已经足够让后面的消息正常走 ✓ */
+        try {
+          clearTimeout(st._stuckTimer);
+          st._stuckTimer = setTimeout(() => {
+            try {
+              if (!st.running) return;
+              const ms = Date.now() - Number(st.startedAt ?? 0);
+              if (ms < 3 * 60 * 1000) return;
+              log.warn(
+                `[${bkey}] 这一轮已经卡了 ${Math.round(ms / 60000)} 分钟（不是慢，是死了）` +
+                  `⇒ **强制释放**，让后面的消息正常走（不再等它）`,
+              );
+              st.running = false;
+              st.startedAt = 0;
+              st.slowMode = false;
+              st.probing = false;
+              st._dropLogged = false;
+              st._generating = false;
+              if (Array.isArray(st.items)) st.items.length = 0;
+            } catch {}
+          }, 3 * 60 * 1000 + 5000);
+          st._stuckTimer.unref?.();
+        } catch {}
         st._dropLogged = false;
  // ⚠️ 2026-10-07 要求：慢模式**还没解除**时新开始的这一轮 = **试探轮** ——
         //    它要是能正常生成完，就说明模型跟上了、可以解除（见 `noteGeneratingDone`）。
@@ -9995,7 +10256,12 @@ if (b.enable === false) {
     // ── 教学相关（只剩两条**明确指令**，没有任何"自动学习"）──────
     if (config.teach.enable) {
       // ① 「忘记：主题」
-      const mForget = /^(?:忘记|删掉|删除|忘掉)\s*[:：]?\s*(.+)$/.exec(text);
+      /* ⚠️⚠️ 2026-11-30 改成**必须带冒号**（用户报的真 bug）——
+ *   原来是 `[:：]?`（冒号可选）⇒ 「忘掉虹桥站那个吧，我瞎说的」整句被当成
+ *   「忘记：主题」，主题变成「虹桥站那个吧，我瞎说的」⇒ 找不到 ⇒ 回「没找到主题」✗
+ *   ⇒ 现在只有「忘记：xxx」「忘掉：xxx」这种**明确指令**才走这条路；
+ *     自然语言说「忘掉那个吧」**一律交给「记笔记」工具**（她自己判断、自己调）✓ */
+const mForget = /^(?:忘记|删掉|删除|忘掉)\s*[:：]\s*(.+)$/.exec(text);
       if (mForget && this.canTeach(event)) {
         await this.doForget(event, mForget[1].trim());
         return;
@@ -10625,20 +10891,18 @@ if (b.enable === false) {
        *   ⚠️ 历史里的 assistant 消息**先剥掉标记**（`[表情:x]` / `[语音]` 那些）——
        *      不然它会把标记当正文复读 ✗
        *   ⚠️ 设成 0 就退回老行为（完全不给历史）✓ */
-      ...(isLiteActive()
-        ? liteHistory(key)
-        : history.getHistory(key, {
-            rounds: this.questLive(String(event?.group_id ?? '')) ? history.questHistoryRounds() : undefined,
-          })),
-      /* ⚠️⚠️⚠️ 2026-11-23：**动态段（背景）放这里** —— 历史之后、他这句话之前。
+      /* ⚠️⚠️⚠️ 2026-12-03 20:56：**动态段（背景 / 群聊记录）挪到 history 之前** ——
+       *   原来是 `[system][history][动态段][他这句]`，而 history 是**滑动窗口**（换窗时丢头部）
+       *   ⇒ 它一断，**排在它后面的动态段（ctx 那 4,000 token）跟着全废** ✗
+       *   实测（`tools/__bucket-cache-proof.mjs` 真打 API）：
+       *     · 只追加不丢窗口 ⇒ miss 168（99.9%）；换窗 ⇒ miss 1,198（99.0%）
+       *   ⇒ 把**稳定的往前放、易变的往后放**：
+       *       `[system][ctx 桶][history（换窗时断）][他这句]`
+       *     这样 ctx 的桶能一直命中，history 换窗只废它自己和他这一句 ✓
        *
-       *   为什么是独立一条 user：实测把动态段拼进"他刚说的那句"里会被 4B 当续写素材
+       *   ⚠️ 为什么它必须是**独立一条 user**：实测把动态段拼进"他刚说的那句"里会被 4B 当续写素材
        *   （`【Anon】xx` 那个发言人标注就是这么被学坏的）。
-       *   为什么在历史之后：`said`（他刚说的原话）本来就在动态段里，
-       *   离当前消息越近越不容易被历史里的旧话干扰。
-       *
-       *   ⚠️ 这句"这些不是他新说的话"是**必需的**：不给这句，4B 会把背景当成他在发消息，
-       *      然后回一句莫名其妙的东西（实测过）。 */
+       *   ⚠️ 那句"这些不是他新说的话"是**必需的**：不给这句，4B 会把背景当成他在发消息。 */
       ...(_sysDynamic
         ? [
             {
@@ -10649,6 +10913,40 @@ if (b.enable === false) {
             },
           ]
         : []),
+      /* ⚠️ history 放**动态段之后**（见上面那段注释：稳定的往前放、易变的往后放）——
+       *   ⚠️ 历史里的 assistant 消息**先剥掉标记**（`[表情:x]` / `[语音]` 那些），
+       *      不然它会把标记当正文复读 ✗
+       *   ⚠️ lite 模式用 `config.llm.lite.historyLines`（默认 4 = 2 轮）；设 0 就不给历史 ✓ */
+      /* ⚠️⚠️⚠️ 2026-12-11 加（用户：「**为什么现在还是会根据好几天前的消息来回话，
+       *   是历史消息的时间标记还不够明显吗**」）——
+       *
+       *   查证：`recent`（ctx 段）一直有 `（昨天 19:41）` 这种标记，
+       *   但**这条 history 路一个时间都没有** —— `remember()` 从 12-07 就存了 `at`，
+       *   可拼 messages 的这一步**从来没用它** ⇒ 几天前那句「我去睡了」看起来跟刚说的一样 ✗
+       *   ⇒ 这里把 `at` 变成 `[昨天 19:41]` 前缀加回 content。
+       *   ⚠️ 时刻是**存下来就固定**的 ⇒ 历史文本一字不变 ⇒ **不吃缓存** ✓
+       *   ⚠️ 旧记录没 `at` ⇒ `whenTag` 返回空串，原样给（不瞎编时间）✓ */
+      ...(isLiteActive()
+        ? liteHistory(key)
+        : history.getHistory(key, {
+            rounds: this.questLive(String(event?.group_id ?? '')) ? history.questHistoryRounds() : undefined,
+          })
+      ).map((m) => {
+        if (!m || typeof m !== 'object' || !m.content) return m;
+        /* ⚠️⚠️⚠️ 2026-12-12 修（用户截图：她发「**[02:20] 咦，那边没找到还能撤的提醒啊**」）——
+         *
+         *   真因：上一版对 **assistant（她自己说过的话）也加了 `[02:20]` 前缀** ⇒
+         *   历史里全是「[02:20] xxx」这种形状 ⇒ 她把这套当成**自己该用的格式**、
+         *   直接抄进正文发到群里 ✗✗（同一个坑：写进上下文给人看的字符串，模型会照着抄）
+         *
+         *   ⇒ **只给 user（群友说的）加时间**。她自己说过什么时间没那么要紧，
+         *     而一旦给她的原话加前缀，那就是**示范**，她一定学 ✓
+         *   ⚠️ 时刻存下来就固定 ⇒ 历史文本不变 ⇒ 不吃缓存 ✓
+         *   ⚠️ 旧记录没 `at` ⇒ `[较早] `（见 `whenTag`），不瞎编具体时间 */
+        if (m.role === 'assistant') return m;
+        const tag = history.whenTag(m.at);
+        return tag ? { ...m, content: tag + String(m.content) } : m;
+      }),
       // 明确标出「这是刚发来的那条」——
       // 不标的话模型容易把上下文里的最后一条当成当前消息，然后答非所问（踩过）。
       //
@@ -11653,13 +11951,162 @@ if (privateWork.isWorkChat(event)) return false;
              *   · `拍照`：只记下"想拍什么"，真生成在下面那段 `runPhoto()`（图是单独补发的）✓ */
             if (c.name === '搜') {
               const q = String(c.args?.词 ?? c.args?.query ?? '').trim();
-              if (q) {
+              /* ALREADY_PATCHED_URL_FETCH —— 2026-12-03（用户：「不另加工具，直接在原工具加一条路」）——
+               *   现场：群里有人发了个微信公众平台链接，她回「我这儿打开是一堆乱码」「卡在验证页」——
+               *   而她**根本没有打开链接的能力**（26 个工具里没有任何一个读 URL）⇒ 那是编的 ✗
+               *   ⇒ 在「搜」里加一条：**给的是 URL 就直接抓正文**，不走搜索。
+               *   ⚠️ 抓不到（微信/知乎这类 JS 渲染 + 反爬）就**老实说抓不到**，别编"乱码/验证页" ✓ */
+              if (/^https?:\/\/\S+$/i.test(q)) {
+                try {
+                  const ua =
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
+                  const r = await fetch(q, {
+                    headers: { 'User-Agent': ua, Accept: 'text/html,application/xhtml+xml' },
+                    signal: AbortSignal.timeout(15000),
+                    redirect: 'follow',
+                  });
+                  const html = await r.text();
+                  /* 正文提取：先看有没有"文章正文"那种容器，没有就退化成去标签取纯文本 */
+                  let body = '';
+                  const m =
+                    /<div[^>]*(?:rich_media_content|js_content|article-content|post-content|entry-content)[^>]*>([\s\S]*?)<\/div>/i.exec(
+                      html,
+                    );
+                  const src = m ? m[1] : html;
+                  body = src
+                    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                    .replace(/<[^>]+>/g, ' ')
+                    .replace(/&nbsp;/g, ' ')
+                    .replace(/&amp;/g, '&')
+                    .replace(/&lt;/g, '<')
+                    .replace(/&gt;/g, '>')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                  const title = (/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? '')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                  if (body.length >= 120) {
+                    log.info(`[搜] URL 直抓：[${body.length} 字] ${q.slice(0, 80)}`);
+                    parts2.push(
+                      `### 打开这个链接（原文节选，照它说，别自己补）\n${title ? `标题：${title}\n` : ''}${body.slice(0, 1200)}`,
+                    );
+                  } else {
+                    log.info(`[搜] URL 直抓拿不到正文（${body.length} 字，多半是 JS 渲染/反爬）：${q.slice(0, 80)}`);
+                    parts2.push(
+                      '### 这个链接打不开\n' +
+                        '这个网址的内容抓不到（多半是微信/知乎那种要登录或用脚本加载的站，' +
+                        `或者要扫码验证）。**照实说你看不到这条链接里的内容**，` +
+                        '让他把关键那几段贴过来、或者一句话说个大概 —— 🚫 别编"乱码""验证页"这种 ✗',
+                    );
+                  }
+                } catch (e) {
+                  log.warn(`[搜] URL 直抓失败：${e.message}`);
+                  parts2.push(
+                    `### 这个链接打不开\n抓的时候出错了（${e.message}）。` +
+                      '**照实说打不开**，让他贴几句或说个大概，🚫 别编里面的内容 ✗',
+                  );
+                }
+              } else if (q) {
                 try {
                   const results = await searchMod.searchSmart(q, {
                     limit: config.search?.results ?? 5,
                   });
                   if (results?.length) {
-                    parts2.push(`### 搜「${q}」\n${searchMod.searchBlock(q, results)}`);
+                    const 搜到的 = searchMod.searchBlock(q, results);
+                    parts2.push(`### 搜「${q}」\n${搜到的}`);
+                    /* ⚠️⚠️ 2026-11-30 补（用户：「还是没记。明明这两天肯定调用过了」）——
+                     *   搜索结果**落成一条笔记**，原来只写在 `runReadTool` 那条路上
+                     *   （11917 的 `SEARCHY = ['搜','搜图','查B站']`），可**`搜` 根本不走 runReadTool**
+                     *   —— 上面 11651 的注释就写着「这两个不走 runReadTool，各有一条自己的路」✗
+                     *   ⇒ 结果就是：搜图会记、**搜一次都记不进去**（笔记里「搜索·」恒 0 条）。
+                     *   ⇒ 在这里补上。主题不带日期（同一个词问两次就覆盖），日期写正文 ✓ */
+                    log.info(`[记忆] 搜索笔记：开始写「${q.slice(0, 40)}」`);
+                    try {
+                      /* ⚠️⚠️ 2026-11-30 改：**必须提炼**，不能原样存。
+                       *   原来直接存 searchBlock 的前 300 字 ⇒ 记进去的是
+                       *   「# 【联网搜索结果】以下是系统刚帮你搜到的…1. 某某新闻 - 发布时间：… 信息来源：…」
+                       *   —— 系统提示头 + 网页正文开头 + 发布时间，**一句能用的知识都没有** ✗
+                       *   ⇒ 先用一次云端轻调用压成「是什么 / 怎么样」；失败才退回原文（且去掉提示头）。
+                       *   ⚠️ `phrase` 走 noLite（云端），不会抢本地那个 KV 槽 ✓ */
+                      let 正文 = '';
+                      try {
+                        const sysLines = [
+                          '你在帮一个角色把**搜索结果**压成她笔记里能用的一条。只输出内容本身，不要解释、不要前缀。',
+                          '要求：',
+                          '- 一句话说清「是什么 / 怎么样」，最多三条，每条一行，40 字以内',
+                          '- 去掉发布时间 / 信息来源 / 网页标题 / 「据报道」「近日」这类新闻腔',
+                          '- 不要「我查了一下」「根据搜索结果」这种口气',
+                          '- 搜的是梗 / 黑话 ⇒ 直接给它的意思和用法',
+                          /* ⚠️⚠️ 2026-12-07 加（现场 200000007）：N370 的笔记被压成
+                           *   「经衡阳、长沙、武昌、郑州…等站」—— 韶关东/源潭全丢了，
+                           *   下次她翻笔记就少了那几站，还得再搜一遍 ✗
+                           *   ⇒ 「40 字以内」那条**不适用于清单类数据** ✓ */
+                          '- ⚠️⚠️ **碰到清单类的东西必须抄全**（经停站 / 站点 / 时刻表 / 参数表 / 步骤 / 价格档位）：',
+                          '  这一类**不受 40 字限制**，按原文顺序完整抄（站名一个不落、时刻照原文）；',
+                          '  🚫 别用「等站」「等等」「…」省略 —— 省掉的那几个往往正是下次要用的 ✗',
+                          '- 同一件事搜到好几版 ⇒ 留**最详细**的那一版 ✓',
+                          '⚠️ **输出第一行只写时效**，格式严格是「时效：X」，X 只能取这四个之一：',
+                          '  当天 / 一周内 / 长期 / 长期但会变',
+                          '  · 天气、票价、某活动今天几点 ⇒ 当天',
+                          '  · 版本更新、新闻 ⇒ 一周内',
+                          '  · 常识、指令、某个东西是什么 ⇒ 长期',
+                          '  · 政策、人事、服务器状态这种会变的事实 ⇒ 长期但会变',
+                          '第二行开始才是内容。',
+                        ].join(String.fromCharCode(10));
+                        const r1 = await phrase({
+                          system: sysLines,
+                          user: `搜的是：${q}` + String.fromCharCode(10, 10) + String(搜到的).slice(0, 900),
+                          maxTokens: 400,
+                          timeoutMs: 15000,
+                        });
+                        正文 = String(r1 || '').trim().replace(/\s*\n\s*/g, ' ｜ ').slice(0, 420);
+                      } catch (e3) {
+                        log.debug(`[记忆] 提炼搜索结果失败（退回原文）：${e3.message}`);
+                      }
+                      /* ⚠️ 2026-11-30：从第一行里抠时效（「时效：X」），抠不到才用「待定」 */
+                      let shelf = '待定';
+                      const ms = 正文.match(/^\s*时效[:：]\s*([^｜|\n]{1,8})/);
+                      if (ms) {
+                        const v = ms[1].trim();
+                        if (['当天', '一周内', '长期', '长期但会变'].includes(v)) shelf = v;
+                        正文 = 正文.replace(/^\s*时效[:：][^｜|]*\s*(｜|\|)?\s*/, '').trim();
+                      }
+                      if (!正文) {
+                        /* 兜底：去掉系统提示头（「# 【联网搜索结果】…搜索词：「…」」那一段）再存 */
+                        正文 = String(搜到的)
+                          .replace(/^[\s\S]{0,160}?搜索词：「[^」]*」/, '')
+                          .replace(/\s+/g, ' ')
+                          .trim()
+                          .slice(0, 300);
+                      }
+                      if (正文) {
+                        const day = new Date().toLocaleDateString('sv-SE');
+                        const want = `搜索·${q}`.slice(0, 50);
+                        let title = want;
+                        try {
+                          const pool = (listEntries() ?? [])
+                            .map((e) => ({ title: String(e.title ?? ''), body: String(e.body ?? '') }))
+                            .filter((e) => e.title.startsWith('搜索·'));
+                          const al = await alignTopic(want, pool);
+                          if (al.matched) title = al.title;
+                        } catch {}
+                        const rw = appendRaw(title, 正文, {
+                          by: '工具',
+                          groupId: String(event?.group_id ?? ''),
+                          date: day,
+                          shelf,
+                        });
+                        log.info(
+                          `[记忆] 搜索「${q}」` +
+                            `${title !== want ? `（并进已有的「${title}」）` : ''}` +
+                            `${rw?.ok ? '已记进笔记本' : `没记进（${rw?.error ?? ''}）`}`,
+                        );
+                      }
+                    } catch (e2) {
+                      /* ⚠️ 必须是 warn：debug 在 logLevel=info 时不落盘，错误会凭空消失 */
+                      log.warn(`[记忆] 搜索记进笔记失败：${String((e2 && e2.stack) || e2).split(String.fromCharCode(10))[0]}`);
+                    }
                   } else {
                     parts2.push(`### 搜「${q}」\n（没搜到任何结果 —— 那就照实说不知道，别编）`);
                   }
@@ -14704,7 +15151,17 @@ if (privateWork.isWorkChat(event)) return false;
           try {
             note = String(agentBridge.runningNote() ?? '');
           } catch {}
-          if (!note) return '（这会儿手上没有在做的活）';
+          if (!note) {
+            /* ALREADY_PATCHED_QUOTE_QA_PROGRESS — 2026-12-02：没在跑的活时，
+             *   查**最近失败那一单的报错**（现场：他问「具体是什么报错」，
+             *   她只能答「就是被挡回来了」—— 因为失败原因当场就丢了）✗ */
+            let last = '';
+            try {
+              last = String(agentBridge.lastFailedNote(gid5) ?? '');
+            } catch {}
+            if (last) return last;
+            return '（这会儿手上没有在做的活，最近也没有失败的活）';
+          }
           return `${note}\n⚠️ 用你自己的口气说做到哪了，别提 agent / 脚本 / 工作区。`;
         }
         if (name === '停') {
@@ -14774,6 +15231,26 @@ if (privateWork.isWorkChat(event)) return false;
             task,
             model: selectedModel?.name ?? '',
             related: true,
+            /* ALREADY_PATCHED_ATTACH_IDS：把这次带的图（协议端 file id）交给它，
+             *   由 startRun 自己下载落地 —— 这条路上不能 await（会卡住她的回复）✓ */
+            /* ALREADY_PATCHED_ATTACH_IDS_2 — 2026-12-02（用户：「不会下到无关的图吧」）：
+             *   原来写的是 `event.imageFiles` —— 可 `event` 是**协议端原始 payload**，
+             *   根本没有这个字段（那是 `recent.remember` 才有的）⇒ 永远 undefined，
+             *   等于一张都没下 ✗
+             *   ⇒ 现扫**当前这条消息自己的** image 段，并排除表情包：
+             *     别人的图 / 历史图 / 表情包，一张都不会进来 ✓ */
+            attachFileIds: (() => {
+              try {
+                return (msg.toSegments(event?.message) ?? [])
+                  .filter((sg) => sg?.type === 'image')
+                  .filter((sg) => !msg.isStickerSeg(sg))
+                  .map((sg) => String(sg?.data?.file ?? ''))
+                  .filter(Boolean)
+                  .slice(0, 8);
+              } catch {
+                return [];
+              }
+            })(),
           })
           .catch((e) => log.warn(`[工具] 群里派活失败：${e.message}`));
         log.info(`[工具] 群里派活（主人）：${task.slice(0, 40)}`);
@@ -14925,11 +15402,21 @@ if (privateWork.isWorkChat(event)) return false;
           parts.push(`【群公告】\n${lines}`);
           log.info(`[工具] 读了群 ${gidN} 的公告（${list.length} 条）`);
         } else {
-          parts.push('【群公告】这个群没有公告。');
+          /* ⚠️ 2026-12-03：「**查不到 ≠ 没有**」对群公告同样成立 ——
+           *   "没公告"只说明公告栏空着，不等于群里没这条信息（群规/开服时间/整合包常在群文件里） */
+          parts.push(
+            '【群公告】这个群没有公告。' +
+              '（⚠️ 这不等于"群里没这条信息"：换别的来源 —— 群文件 / 翻记忆 / web_search / 直接问他 ✓ ' +
+              '别拿"没公告"当"不知道"）',
+          );
         }
       } catch (e) {
         log.warn(`[工具] 读群公告失败：${e.message}`);
-        parts.push('【群公告】没读到（协议端没给）。');
+        parts.push(
+          '【群公告】没读到（协议端没给）。' +
+            '（⚠️ 这**不等于**没有公告：换别的来源 —— 群文件 / 翻记忆 / web_search / 直接问他，' +
+            '🚫 别在这停下、也别拿"没读到"当"没有"）',
+        );
       }
       // ② 群文件列表
       try {
@@ -14948,26 +15435,411 @@ if (privateWork.isWorkChat(event)) return false;
           parts.push(`【群文件】${folders.length ? `（含 ${folders.length} 个文件夹）` : ''}\n${[dl, fl].filter(Boolean).join('\n')}`);
           log.info(`[工具] 读了群 ${gidN} 的群文件（${files.length} 个文件 / ${folders.length} 个文件夹）`);
         } else {
-          parts.push('【群文件】这个群根目录没看到文件。');
+          parts.push(
+            '【群文件】这个群根目录没看到文件。' +
+              '（⚠️ 不等于没有：还能翻公告那份 / 翻记忆 / web_search / 直接问他 ✓）',
+          );
         }
       } catch (e) {
         log.debug(`[工具] 读群文件失败：${e.message}`);
-        parts.push('【群文件】没读到（这个协议端可能不支持）。');
+        parts.push(
+          '【群文件】没读到（这个协议端可能不支持）。' +
+            '（⚠️ 换个来源：翻公告 / 翻记忆 / web_search / 直接问他 ✓）',
+        );
       }
       const out = parts.join('\n\n');
       log.info(`[工具] 读群公告/文件合计 ${out.length} 字`);
       return `这个群的公告和群文件（**原文，照这里说，别自己编**）：\n${out}`;
     }
 
-    if (name === 'MC行动') {
-      const gid = String(event?.group_id ?? '');
-      if (!isMainAccount() || config.persona?.id !== 'saki' || !gid || !this.answerServerIn(gid)) return '当前账号或群不能执行 MC 行动。';
-      if (!this.selfId || !msg.isAt(msg.toSegments(event.message), this.selfId)) return '群里需明确 @Saki 才执行 MC 操作。';
+    /* ⚠️⚠️ 2026-12-04 换路（用户：「读的都接，旧的没必要了，容易调用错」「建筑先不接，
+     *   只接服务器的基本管理命令，比如踢人、调时间」）
+     *
+     *   旧的 `MC行动` 走**游戏内客户端桥**（inbox/outbox 文件交换、限地块、256 块、8 种材料），
+     *   还要求游戏里挂着一个她的玩家客户端才动得了；参数是一坨 building 部件数组，
+     *   模型老把它跟「查服务器」混着调 ✗
+     *   ⇒ 现在直接打 dsh_mc_bridge 的 HTTP：`看服务器` 只读、`管服务器` 走控制台命令（白名单）。
+     *   ⚠️ 桥接配置在 `accounts/<QQ>.yml` 的 `mcBridge`（host/port/token），服务端开着就能读 ✓
+     */
+    if (name === '看服务器') {
+      const gidL = String(event?.group_id ?? '');
+      if (gidL && !this.answerServerIn(gidL)) {
+        return (
+          '（⚠️ **这个群不是服务器群** —— 这里不聊服务器的事，这个工具别用。\n' +
+          '在线人数、坐标、方块、模组、版本、端口，一个字都别提。\n' +
+          '他问 ⇒ 一句「这我不清楚诶」带过去，把话聊到**别处**）'
+        );
+      }
+      const br = config.mcBridge;
+      if (!br?.host) return '这台机器还没配 MC 服务器桥接，里面看不到。';
       try {
-        const { mcAction } = await import('./mc-build.js');
-        const dir = join(config.mcBuild?.instance ?? 'C:/minecraftje/.minecraft/versions/示例服务器', 'saki-bridge');
-        return await mcAction(args, {host:config.status?.host, dir, plot:config.mcBuild?.plot, gid});
-      } catch (e) { return `MC 操作未确认：${String(e.message).slice(0,240)}`; }
+        const { makeBridge } = await import('./mc-bridge.js');
+        const b = makeBridge(br);
+        const what = String(args?.看什么 ?? '').trim();
+        const v3 = (v) => (Array.isArray(v) && v.length >= 3
+          ? v.slice(0, 3).map((n) => Math.floor(Number(n))).map((n) => (Number.isFinite(n) ? n : 0))
+          : null);
+        const c = v3(args?.坐标);
+        const d2 = v3(args?.到);
+        const dim = String(args?.维度 ?? '') || undefined;
+        const bare = (id) => String(id ?? '?').replace(/^minecraft:/, '');
+        const top = (counts, n = 10) => Object.entries(counts ?? {})
+          .sort((x, y2) => y2[1] - x[1]).slice(0, n)
+          .map(([id, k]) => `· ${bare(id)} × ${k}`).join('\n');
+        const row = (r) => `(${r[0]}, ${r[1]}, ${r[2]}) ${bare(r[3])}`;
+
+        if (what === '玩家') {
+          /* ⚠️⚠️ 2026-12-05 加降级（用户：「**之前能直接查到的数据通道要留着，更稳定**」）——
+           *
+           *   桥接（`dsh_mc_bridge`）要服务端装着 mod 才通；它挂了不等于服务器关了，
+           *   而「谁在线」这个最常问的事，**对外状态查询（`status.host`）本来就能查到名单** ✓
+           *   ⇒ 桥接连不上就回落到那条老通道：给名字和人数，**没有坐标**（那部分只有桥接有）。
+           *   ⚠️ 两套都挂了才说"没看到"，而且必须说清"没看到 ≠ 服务器关了" ✗ 别顺着答关了
+           */
+          try {
+            const p = await b.ping();
+            const list = p.players ?? [];
+            if (!list.length) return `现在服务器里一个人都没有（世界 ${p.world ?? '?'}，${p.modCount ?? '?'} 个模组）。`;
+            /* ⚠️ 2026-12-05 加：桥接只给坐标、**不给进服时间**（`/ping` 的玩家字段就
+             *   name/x/y/z/yaw/pitch/dim/hand，mod 也没有日志端点）⇒ 自己攒一份"第一次看到"。
+             *   ⚠️ 措辞是「我看他挂着 X 分钟」，**不是**「他上线 X 分钟」—— 她不查的时候不记，
+             *      实际可能更久；第一次看到的人干脆不给数字 ✓（见 `src/mc-presence.js`）*/
+            let seen = {};
+            let presenceText = () => '';
+            try {
+              const mp = await import('./mc-presence.js');
+              seen = mp.notePresence(list.map((pl) => String(pl.name ?? '')));
+              presenceText = mp.presenceText;
+            } catch { /* 记不下来不影响这次回答 */ }
+            const lines = list.map((pl) => {
+              const cx = Number(pl.x ?? 0), cy = Number(pl.y ?? 0), cz = Number(pl.z ?? 0);
+              return `· ${pl.name}（${cx.toFixed(1)}, ${cy.toFixed(1)}, ${cz.toFixed(1)}）`
+                + (pl.dim && pl.dim !== 'minecraft:overworld' ? ` 在 ${pl.dim}` : '')
+                + (pl.hand ? `　手上：${bare(pl.hand)}` : '')
+                + presenceText(seen[String(pl.name ?? '')]);
+            });
+            return `现在 ${list.length} 个人在线（世界 ${p.world ?? '?'}）：\n${lines.join('\n')}`;
+          } catch (eBr) {
+            const d = await queryServer(config.status?.host, (config.status?.cacheSeconds ?? 300) * 1000)
+              .catch(() => null);
+            if (d?.ok && d.online) {
+              const { online, max, names } = d.players ?? {};
+              const list = (names ?? []).filter(Boolean);
+              /* ⚠️ 这条通道也记一次「第一次看到」—— 否则桥接挂着的那段时间她照样能报人名，
+               *   但时长会从桥接恢复那一刻重新开始算，等于白攒 ✓ */
+              let seenD = {};
+              let ptext = () => '';
+              try {
+                const mp = await import('./mc-presence.js');
+                seenD = mp.notePresence(list);
+                ptext = mp.presenceText;
+              } catch { /* 记不下来不影响 */ }
+              return `（桥接这会儿连不上，走的是对外状态查询，所以只有名字、没有坐标）\n`
+                + (list.length
+                  ? `现在 ${online ?? list.length}/${max ?? '?'} 人在线：${list.map((n) => n + ptext(seenD[n])).join('、')}`
+                  : `现在 ${online ?? '?'}/${max ?? '?'} 人在线（服务器没给名单）`);
+            }
+            return `（桥接和对外查询这会儿都连不上 —— 这是**没看到**，不代表服务器关了。照实说"我这儿一时连不上"）`;
+          }
+        }
+
+        if (what === '方块') {
+          if (!c) return '要看某个方块得给我 [x, y, z] 三个数。';
+          const s = await b.block(c[0], c[1], c[2], dim);
+          if (s?.ok === false) return `那个位置没读到：${String(s.error ?? '').slice(0, 120)}`;
+          const nbtTxt = s?.nbt ? `\n方块数据：${String(s.nbt).slice(0, 240)}` : '';
+          return `(${c[0]}, ${c[1]}, ${c[2]}) 是 ${s.block ?? s.id ?? '?'}${nbtTxt}`;
+        }
+
+        if (what === '地形') {
+          if (!c || !d2) return '看地形得给一片范围的两个角 [x, y, z]（y 随便填，会被忽略）。';
+          const step = Math.max(1, Math.min(16, Number(args?.采样 ?? args?.步长) || 8));
+          const h = await b.height(Math.min(c[0], d2[0]), Math.min(c[2], d2[2]),
+            Math.max(c[0], d2[0]), Math.max(c[2], d2[2]), step, dim);
+          const arr = h?.samples ?? [];
+          if (!arr.length) return '那片范围没采到高度（坐标可能跑到世界外面去了）。';
+          const ys = arr.map((r) => Number(r[1])).filter(Number.isFinite);
+          const surf = {};
+          for (const r of arr) surf[r[3]] = (surf[r[3]] ?? 0) + 1;
+          return `那片地面 y 从 ${Math.min(...ys)} 到 ${Math.max(...ys)}`
+            + `（${arr.length} 个采样点，每 ${h.step ?? step} 格一个），表面铺的是：\n${top(surf, 8)}`
+            + `\n最高的几处：\n${arr.slice().sort((x, y2) => y2[1] - x[1]).slice(0, 5).map(row).join('\n')}`;
+        }
+
+        if (what === '区域') {
+          if (!c || !d2) return '看区域得给两个对角 [x, y, z]。';
+          const lo = [Math.min(c[0], d2[0]), Math.min(c[1], d2[1]), Math.min(c[2], d2[2])];
+          const hi = [Math.max(c[0], d2[0]), Math.max(c[1], d2[1]), Math.max(c[2], d2[2])];
+          const vol = (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
+          if (vol > 500000) return `这块太大（${vol} 格），一次最多扫 50 万格 —— 范围缩小点。`;
+          const a = await b.area({
+            x1: lo[0], y1: lo[1], z1: lo[2], x2: hi[0], y2: hi[1], z2: hi[2],
+            dim, limit: 30, includeBlocks: true,
+          });
+          if (a?.ok === false) return `没扫成：${String(a.error ?? '').slice(0, 120)}`;
+          const kinds = Object.keys(a.counts ?? {}).length;
+          return `(${lo.join(', ')})~(${hi.join(', ')}) 里 ${a.count} 个非空方块，${kinds} 种：\n${top(a.counts, 15)}`
+            + ((a.blocks ?? []).length ? `\n几个点：\n${(a.blocks ?? []).slice(0, 8).map(row).join('\n')}` : '');
+        }
+
+        if (what === '找方块') {
+          const q = String(args?.找什么 ?? '').trim();
+          if (!q) return '得说清找什么（方块 ID 或模组名，比如 create / mtr / stone_bricks）。';
+          const radius = Math.max(1, Math.min(96, Number(args?.半径) || 32));
+          const f = await b.find({
+            x: c?.[0], y: c?.[1], z: c?.[2],
+            radius, vRadius: Math.min(48, radius), q, limit: 12, dim,
+          });
+          if (f?.ok === false) return `没找到：${String(f.error ?? '').slice(0, 120)}`;
+          if (!f?.count) return `${c ? `(${c.join(', ')})` : '在线玩家'} 周围 ${radius} 格里没找到「${q}」。`;
+          return `找到 ${f.count} 个跟「${q}」有关的方块（${Object.keys(f.counts ?? {}).length} 种）：\n${top(f.counts, 12)}`
+            + ((f.blocks ?? []).length ? `\n几个位置：\n${(f.blocks ?? []).slice(0, 8).map(row).join('\n')}` : '');
+        }
+
+        if (what === '聊天') {
+          const ch = await b.chat(15);
+          if (ch?.ok === false) {
+            return `读不到游戏内聊天（${ch.error ?? '这个模式没有客户端聊天流'}）—— 别编，就说游戏里的话你看不见。`;
+          }
+          const lines = (ch.lines ?? ch.messages ?? []);
+          if (!lines.length) return '游戏里这会儿没人说话。';
+          return `游戏里刚才在说：\n${lines.slice(-15).map((s) => '· ' + String(s).slice(0, 120)).join('\n')}`;
+        }
+
+        /* ⚠️⚠️⚠️ 2026-12-12 加（用户：「**给机器人的看服务器工具也加上这个看服务器日志的功能，
+         *   如果问 bot 为什么还没启动或者其他什么问题都能直接回答出来**」）——
+         *
+         *   背景：查"为什么启动不了"要读面板日志，而那条路原来只有 `管MC面板`
+         *   （还得绕子代理、一次十几秒）⇒ 她答不了这种问题 ✗
+         *   ⇒ 直接在 `看服务器` 开一条：**读运行日志 / 读崩溃报告**，一次调用就拿到 ✓
+         *
+         *   ⚠️ 走面板（mslx），不是桥接 —— 桥接只能读方块，读不了日志文件 ✓
+         *   ⚠️ 面板只认 server_id ⇒ 得先按名字解析 ✓ */
+        if (what === '日志' || what === '崩溃') {
+          const cfgP = config.mslx;
+          if (!cfgP?.url) return '没配 MSLX 面板，读不到服务器日志。';
+          const { makePanel } = await import('./mslx-mcp.js');
+          const panel = makePanel(cfgP);
+          const wantName = String(args?.哪个服 ?? '示例服务器Server').trim();
+          let list = [];
+          try {
+            const st = await panel.call('query_server_status', {});
+            const raw = String(st.text ?? '');
+            /* ⚠️ 2026-12-12 踩到：不能找 `[` —— 那是 `[SUCCESS]` 的开头，
+             *   会切出 `[SUCCESS] 当前服务器列表…` 这种非 JSON ✗ ⇒ 找 `[{` 才稳 ✓ */
+            const i0 = raw.indexOf('[{');
+            const i1 = raw.lastIndexOf(']');
+            if (i0 >= 0 && i1 > i0) list = JSON.parse(raw.slice(i0, i1 + 1));
+          } catch { /* 拿不到列表就按名字猜 */ }
+          const arr = Array.isArray(list) ? list : [];
+          const hit = arr.find((x) => String(x?.name ?? '').toLowerCase() === wantName.toLowerCase())
+            ?? arr.find((x) => String(x?.name ?? '').toLowerCase().includes(wantName.toLowerCase()));
+          if (!hit) {
+            const names = arr.map((x) => x?.name).filter(Boolean).slice(0, 8);
+            return `面板上没找到叫「${wantName}」的服${names.length ? `（有的是：${names.join('、')}）` : ''}。`;
+          }
+          const tail = Math.max(10, Math.min(300, Number(args?.多少行) || 60));
+          const r = await panel.call('read_server_log', {
+            server_id: Number(hit.id),
+            log_type: what === '崩溃' ? 'crash_report' : 'latest',
+            tail_lines: tail,
+          });
+          if (r?.ok === false) return `日志没读到：${String(r.text ?? '').slice(0, 200)}`;
+          const body = String(r.text ?? '')
+            .replace(/^\[SUCCESS\][^\n]*\n?/, '')
+            .replace(/```(?:log)?\n?/g, '')
+            .trim();
+          if (!body) {
+            return what === '崩溃'
+              ? `${hit.name}：**没有崩溃报告**（说明它不是崩在 Java 里，多半是被外部杀掉的）。`
+              : `${hit.name}：日志是空的。`;
+          }
+          const allLines = body.split('\n').filter(Boolean);
+          const keyLines = allLines
+            .filter((l) => /ERROR|Exception|Caused by|Failed|OutOfMemory|Shutting down|crash/i.test(l))
+            .slice(-12);
+          const tailLines = allLines.slice(-Math.min(25, tail));
+          return [
+            `【${hit.name} 当前状态：${hit.status ?? '?'}】`,
+            what === '崩溃'
+              ? '最近一次崩溃报告（末尾）：'
+              : `运行日志末尾 ${tailLines.length} 行（**最后一行就是它停的地方**）：`,
+            tailLines.join('\n'),
+            keyLines.length ? `\n⚠️ 里面的报错行：\n${keyLines.join('\n')}` : '\n（没有 ERROR / Exception 行）',
+            '\n⚠️ 判断口径：**最后一行时间不再变化 = 进程已经死了**（不是"还在加载"）；' +
+              '日志里既没异常、又没崩溃报告 ⇒ 多半是被外部杀掉的（内存不足最常见）。照实说，别编具体原因。',
+          ].join('\n').slice(0, 4000);
+        }
+
+        return '「看什么」得是 玩家 / 方块 / 地形 / 区域 / 找方块 / 聊天 / 日志 / 崩溃 里的一个。';
+      } catch (e) {
+        // ⚠️ 连不上 ≠ 服务器关了 —— 只有「查服务器」才判开没开
+        return `看服务器出错（这次是**没看到**，不代表服务器有问题）：${String(e?.message ?? e).slice(0, 200)}`;
+      }
+    }
+
+    /* ⚠️⚠️ 2026-12-04 新增：`管服务器` —— 控制台执行**一条**管理命令。
+     *   用户用人话提（"把时间调到晚上""把捣乱的那个踢了"）⇒ 模型自己翻成 MC 命令 ✓
+     *   ⚠️ 白名单是**安全边界**（不是替她判断要不要做）：/exec 能跑任意命令，
+     *      包括 stop / op / ban ⇒ 不限死她会把服关了 ✗
+     *   ⚠️ 只有主人能用：别人 @ 她也能踢人的话，等于把管服权限给了全群 ✗ */
+    if (name === '管服务器') {
+      const gidA = String(event?.group_id ?? '');
+      if (!isMainAccount() || config.persona?.id !== 'saki') return '这个号不管服务器。';
+      if (gidA && !this.answerServerIn(gidA)) {
+        return '（⚠️ 这个群不聊服务器的事，这个工具别用 —— 一句带过去）';
+      }
+      if (!config.ownerQQ || String(event?.user_id ?? '') !== String(config.ownerQQ)) {
+        return '（只有主人能让我动服务器 —— 你替他动不了。要动让他自己来说）';
+      }
+      if (gidA && (!this.selfId || !msg.isAt(msg.toSegments(event.message), this.selfId))) {
+        return '群里要明确 @ 我 才能动服务器。';
+      }
+      const brA = config.mcBridge;
+      if (!brA?.host) return '这台机器还没配 MC 服务器桥接。';
+      const raw = String(args?.命令 ?? '').trim().replace(/^\/+/, '');
+      if (!raw) return '命令是空的，没动。';
+      if (/[\n;|&]/.test(raw)) return '一次只能一条，别用分隔符串起来 —— 要几件分几次。';
+      const head = raw.split(/\s+/)[0].toLowerCase();
+      /* ⚠️ 允许的就这些（都是"管服日常"）；**不在表里的一律拒**，
+       *    包括 stop / op / deop / ban / ban-ip / pardon / reload / kill ✗ */
+      const ALLOW = new Set([
+        'kick', 'time', 'weather', 'gamerule', 'difficulty', 'whitelist',
+        'give', 'gamemode', 'tp', 'effect', 'clear', 'xp',
+        'say', 'tell', 'msg', 'list', 'seed', 'save-all',
+        'spawnpoint', 'setworldspawn', 'enchant', 'playsound', 'title', 'stopsound',
+      ]);
+      if (!ALLOW.has(head)) {
+        return `「${head}」这条我不动（不在能用的范围里）。能用的：${[...ALLOW].join(' / ')}`;
+      }
+      if (head === 'whitelist' && /\boff\b/i.test(raw)) return '关白名单这个我不做 —— 关了谁都能进。';
+      if (head === 'kick' && /@[aer]\b/i.test(raw)) return '一次踢所有人这个我不做 —— 要踢谁就点名。';
+      if (head === 'gamerule' && /\b(randomTickSpeed)\b/i.test(raw) && /\s\d{2,}/.test(raw)) {
+        return 'randomTickSpeed 调这么大我不动 —— 会卡服。';
+      }
+      try {
+        const { makeBridge } = await import('./mc-bridge.js');
+        const b2 = makeBridge(brA);
+        const res = await b2.exec([raw], { console: true });
+        if (res?.ok === false) return `没执行成：${String(res.error ?? '').slice(0, 160)}`;
+        const r0 = res?.results?.[0]?.result;
+        const okish = typeof r0 === 'number' ? r0 > 0 : true;
+        log.info(`[管服务器] 主人让它执行 /${raw} ⇒ result=${r0}`);
+        return okish
+          ? `已在服务器控制台执行：/${raw}（返回 ${r0}）—— 这是服务器给的返回值，要确认实际效果就再「看服务器」看一眼。`
+          : `执行了 /${raw}，但服务器返回 0 —— 多半是没生效（对象不在线 / 名字写错 / 参数不对）。照实说。`;
+      } catch (e) {
+        return `命令没送到（这次是**没连上**，不代表服务器关了）：${String(e?.message ?? e).slice(0, 200)}`;
+      }
+    }
+    /* ⚠️⚠️ 2026-12-05 新增：`管MC面板` —— MSLX 面板的**唯一入口**。
+     *
+     *   用户原话：「可以套工具吗，只做一个入口工具，调到这个入口工具再交给子代理调用 MSLX 工具」
+     *           「这些操作只能群管理员能够命令」
+     *
+     *   为什么不让 Saki 直接拿 53 个面板工具：
+     *     · 她跑小模型，在 53 个工具里挑容易挑错 —— 面板上挑错是**真事故**（启错服/踢错人）✗
+     *     · 53 个工具的 schema 每轮都进 `tools` 段（前缀缓存的一部分）⇒ 为她很少用的运维工具
+     *       长期付 token ✗
+     *   ⇒ 她只拿这一个，把大白话交给 `src/mslx-agent.js`（云端模型 + 精选 13 个工具）去挑 ✓
+     *
+     *   权限（用户定的）：群聊 = **群管理员或群主**；私聊 = 只有主人。而且群里还要 @ 她。
+     *   ⚠️ 判在 **handler** 里，不放到子代理里 —— 放进去就等于开了个绕过口子 ✗ */
+    if (name === '管MC面板') {
+      /* ⚠️ 2026-12-05：**只有主号能管面板**（跟「管服务器」同一条口径）——
+       *   三个号的工具清单一样（项目铁律），但「谁真能执行」要收口：
+       *   Anon 那边本来就有「服务器的事让给主号」的让位逻辑，两个号都能真的重启面板
+       *   就会重复执行 / 互相打脸 ✗ */
+      if (!isMainAccount() || config.persona?.id !== 'saki') return '这个号不管面板。';
+      const gidP = String(event?.group_id ?? '');
+      const uidP = String(event?.user_id ?? '');
+      const roleP = String(event?.sender?.role ?? '');
+      const isOwnerP = !!config.ownerQQ && uidP === String(config.ownerQQ);
+      const isAdminP = !!gidP && (roleP === 'admin' || roleP === 'owner');
+      if (!isOwnerP && !isAdminP) {
+        return '（面板只有**群管理员**能让我动 —— 你不行。要动让他自己来跟我说）';
+      }
+      if (gidP && (!this.selfId || !msg.isAt(msg.toSegments(event.message), this.selfId))) {
+        return '群里要明确 @ 我 才能动面板。';
+      }
+      if (gidP && !this.answerServerIn(gidP)) {
+        return '（⚠️ 这个群不聊服务器的事，这个工具别用 —— 一句带过去）';
+      }
+      const cfgP = config.mslx;
+      if (!cfgP?.url) return '还没配 MSLX 面板，动不了。';
+      const whatP = String(args?.要做什么 ?? '').trim();
+      if (!whatP) return '「要做什么」是空的，没动面板。';
+      const whichP = String(args?.哪个服 ?? '').trim();
+      try {
+        const { runPanelAgent } = await import('./mslx-agent.js');
+        const r = await runPanelAgent({ panelCfg: cfgP, instruction: whatP, server: whichP });
+        log.info(`[管MC面板] ${uidP}（${roleP || (isOwnerP ? '主人' : '?')}）要：${whatP.slice(0, 60)}`
+          + ` ⇒ ${r.ok ? '完成' : '没成'}，面板操作 ${r.trace.length} 次`
+          + (r.trace.length ? '：' + r.trace.map((x) => `${x.tool}${x.ok ? '✓' : '✗'}`).join(' ') : ''));
+        return String(r.text ?? '').slice(0, 1200) || '面板那边没给结果。';
+      } catch (e) {
+        return `面板没弄成（这次是**没连上 / 出错了**，不代表服务器没问题）：${String(e?.message ?? e).slice(0, 200)}`;
+      }
+    }
+    /* ⚠️⚠️ 2026-12-08 新增：`等事件` —— **条件触发**（不是定时）。
+     *
+     *   用户原话：「**当有人上浮时就开始放**」⇒ 她拿 `set_reminder` 排了个 02:00 的提醒
+     *   「看一眼服务器有没有人」⇒ 那是**定时去碰运气**（人 1:40 来她不知道，3:00 来她早过了）✗
+     *   又说：「**定时任务还不够智能，这种触发事件应该自动生成一个服务器有人的触发器而不是定时**」
+     *   再补：「**不是单指服务器的，只要是这种类似的就应该自动制作一个触发器**」。
+     *
+     *   ⇒ 这里挂条件；轮询在 `src/index.js`（每 30 秒看一次在线人数），
+     *     条件成立就调 `bot.runDueTask()` **叫她**，做什么由她自己定 ✓
+     *   ⚠️ 触发时**不替她执行动作** —— 她保留"放不放、怎么放"的判断权。 */
+    if (name === '等事件') {
+      if (!isMainAccount() || config.persona?.id !== 'saki') return '这个号不管这些。';
+      const gidW = String(event?.group_id ?? '');
+      const uidW = String(event?.user_id ?? '');
+      const roleW = String(event?.sender?.role ?? '');
+      const isOwnerW = !!config.ownerQQ && uidW === String(config.ownerQQ);
+      const isAdminW = !!gidW && (roleW === 'admin' || roleW === 'owner');
+      if (!isOwnerW && !isAdminW) return '（这种要等条件的事只有管理员能让我挂 —— 找他来说）';
+      if (gidW && (!this.selfId || !msg.isAt(msg.toSegments(event.message), this.selfId))) {
+        return '群里要明确 @ 我 才能挂这种条件。';
+      }
+      const whatW = String(args?.等什么 ?? '').trim();
+      const doW = String(args?.做什么 ?? '').trim();
+      const tgtW = String(args?.等谁上 ?? '').trim();
+      if (!doW) return '得说清"到时候做什么"我才挂得上。';
+      /* ⚠️ 2026-12-08 改（用户：「**这个逻辑不对，是有人上服务器的时候才踢，
+       *   不是马上检测服务器有没有人**」）——
+       *   现场：<主人> 说「检测到小豆上浮就重复杀死他」，她挂成了 `player_online`（**任意人**上线）
+       *   ⇒ 别人一上来也会触发"杀小豆" ✗
+       *   ⇒ **只要给了玩家名就用 `player_join`**（只认那个人），别让她选错 ✓ */
+      const condW = tgtW ? 'player_join'
+        /* ⚠️ 2026-12-13 加（用户截图：淅雨霁月说「伺服器可用时请告诉我一声」，
+         *   她只口头答应「服务器一起来我就跟你说一声」、**一个工具都没调**）——
+         *   "服务器能用了 / 开好了 / 可用" 必须落到 `server_up` 上，不能光答应 ✗ */
+        : (/开起来|开好了|能用了|可用|修好/.test(whatW) ? 'server_up'
+          : /关掉|关服|停服|关了/.test(whatW) ? 'server_down'
+            : (/走光|都走|没人/.test(whatW) ? 'all_offline' : 'player_online'));
+      try {
+        const w = await import('./watch.js');
+        const it = w.add({
+          groupId: gidW,
+          server: config.mcBridge?.host || '',
+          condition: condW,
+          target: tgtW,
+          what: doW,
+          by: uidW,
+          byName: String(event?.sender?.card || event?.sender?.nickname || ''),
+        });
+        log.info(`[等事件] ${uidW} 挂了条件 ${condW}${tgtW ? '(' + tgtW + ')' : ''}（${it.id}）：${doW.slice(0, 60)}`);
+        const descW = condW === 'player_join' ? `**${tgtW} 一上线**`
+          : condW === 'all_offline' ? '**服务器里人走光**'
+            : condW === 'server_up' ? '**服务器能连上了（开起来）**'
+              : condW === 'server_down' ? '**服务器关掉**'
+                : '**服务器一有人上线**';
+        return `挂上了（${it.id}）：${descW} 就叫我，到时候我去${doW.slice(0, 40)}。`
+          + '这期间不用你盯，一发生我就动。';
+      } catch (e) {
+        return `没挂上：${String(e?.message ?? e).slice(0, 160)}`;
+      }
     }
     if (name === '翻记忆') {
       /* ⚠️ 2026-11-27 加：她能自己翻旧账（借鉴 dsh-world 的 memory_find）——
@@ -15058,9 +15930,15 @@ if (privateWork.isWorkChat(event)) return false;
         if (!q) return '⚠️ 要说清查哪个词（「查什么」参数）';
         const hit = memeWiki.lookup(q);
         if (!hit) {
+          /* ⚠️⚠️ 2026-12-03 改（现场：他问「奥力给」是什么意思，查梗工具没命中
+           *   ⇒ 她回了「我这儿梗库里翻了一遍没有这条」，然后靠"印象"给了个解释 ✗）
+           *   原来这里教的是「就照实说你没听过」⇒ **等于教她拿"没查到"当终点** ✗
+           *   ⇒ 本地词库只是网络梗的静态快照：没收录 ≠ 没这个词，**必须换联网再查一次** ✓ */
           return (
-            `词库里没有「${q}」—— 就照实说你没听过这个词，别自己编一个解释 ✗` +
-            '（也别顺口说"这是某某梗"）'
+            `词库里没有「${q}」—— ⚠️ 这只说明**本地词库**没收录，**不等于没这个词**。` +
+            '⇒ 别停在这，换 `web_search` 搜一次（就搜这个词本身，必要时后面加「是什么意思」或「梗」）；' +
+            '搜到意思再照你自己的口气接 ✓ ' +
+            '🚫 别用「我没听过 / 没这个词」收场（那是没查完就认输 —— 换一个工具还能查）'
           );
         }
         const parts = [`**${hit.title}**`];
@@ -15883,9 +16761,26 @@ if (privateWork.isWorkChat(event)) return false;
       //      已经发过的不动（`remind.latestSent` 那种情况在提示词里让她如实说"已经发过了"）✓
       if (name === '取消提醒') {
         const gid0 = String(event?.group_id ?? '');
+        /* ⚠️⚠️⚠️ 2026-12-12 修（用户：「**本来应该撤回的提醒撤回失败了**」）——
+         *
+         *   现场（02:20）：<主人> 让撤提醒，她调了「取消提醒」却回「没找到还能撤的提醒」。
+         *   查 `state/remind.json`：群 200000007 **确实有一条未发的**
+         *   （「提醒大豆上浮玩一下」，by=**394842535**）—— 但 <主人> 是 **10000001** ✗
+         *
+         *   真因：这里 `latest({ by: 当前说话人 })` ⇒ **只能撤自己挂的**，
+         *   别人挂的、或者机器人自己排的，一律说"没找到" ✗
+         *
+         *   ⇒ **主人 / 群管理员可以撤这个群最近一条未发的（不管谁挂的）**，
+         *     普通群友仍然只能撤自己的（不许撤别人的）✓ */
+        const uidC = String(event?.user_id ?? '');
+        const roleC = String(event?.sender?.role ?? '');
+        const isOwnerC = !!config.ownerQQ && uidC === String(config.ownerQQ);
+        const isAdminC = !!gid0 && (roleC === 'admin' || roleC === 'owner');
         let cur = null;
         try {
-          cur = remind.latest({ by: String(event?.user_id ?? ''), groupId: gid0 });
+          cur = isOwnerC || isAdminC
+            ? remind.latest({ groupId: gid0 })
+            : remind.latest({ by: uidC, groupId: gid0 });
         } catch (e) {
           return `⚠️ 这次没取消成：${e.message}`;
         }
@@ -16387,7 +17282,7 @@ if (privateWork.isWorkChat(event)) return false;
       '**在 MC 服务器群里发截图，绝大部分是建好了拿出来给人看，不是报修。**',
       '',
       '- **先夸。** 然后找他建的细节说一句，让他知道你真在看。',
-      '  例：「这站台做得挺讲究啊。」「好家伙这是你自己搭的？」「停车场车道线画得我服。」',
+      '  例：「这站台做得讲究啊。」「好家伙这是你自己搭的？」「停车场车道线画得我服。」',
       '- 可以问一句细节（「这是哪个站」「建了多久」），表示你在意。',
       '- **绝对不要说**：「你要我看哪部分」「有具体问题吗」「这是报错截图吗」「让我看什么」。',
       '  那是在把展示当工单，很扫兴。',
@@ -16546,7 +17441,7 @@ if (privateWork.isWorkChat(event)) return false;
           ? [
  '**句尾的「捏」要省着用（2026-09-30 反馈「频率太高」）：**',
               '- ⚠️ **大约十条回复里带一两次就够**，别每条都缀，也别连着两条都带。',
-              '- 最自然的位置是你惯用的「**倒是…**」句式：「倒是挺会安排**捏**」。',
+              '- 最自然的位置是你惯用的「**倒是…**」句式：「倒是会安排**捏**」。',
               '- 别的句子**偶尔**来一下就行 —— 「好烦**捏**」「也行**捏**」这种别当成模板。',
               '- ⚠️ 它**不是「呢」的替换品**（你本来很少说「呢」）——',
               '  是**直接缀在句末**的语气词，或者替掉句尾的「啊 / 嘛 / 吧 / 啦」。',
@@ -16747,10 +17642,31 @@ if (privateWork.isWorkChat(event)) return false;
               .trim()
               .slice(0, 100);
             if (!tx) return '';
+            /* ⚠️⚠️⚠️ 2026-12-07 加：**每条带时间**。
+             *   现场（用户：「还是有很多地方完全没有时间提示，老是把以前的事当作今天发生的」）：
+             *   她回「你都睡进车厂了」「他今天问的那些问题」—— 那些是**昨天 / 星期六**的 ✗
+             *   根因：这一段只拼「名字：内容」，m.time 明明有却被丢了 ⇒
+             *   模型看到 6 行**无时序**的话，只能把旧的当刚发生的 ✗
+             *   ⇒ 同一天只给「HH:mm」，**跨天给「M月D日 HH:mm」**（一眼看出不是今天）。
+             *   ⚠️ 这一段在动态段（提示词末尾、每轮重算）⇒ 加时间不影响缓存命中 ✓ */
+            const tm = (() => {
+              const t0 = Number(m.time);
+              if (!Number.isFinite(t0) || t0 <= 0) return '';
+              const d = new Date(t0);
+              const now = new Date();
+              const pad = (x) => String(x).padStart(2, '0');
+              const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+              const sameDay =
+                d.getFullYear() === now.getFullYear() &&
+                d.getMonth() === now.getMonth() &&
+                d.getDate() === now.getDate();
+              return sameDay ? hm : d.getMonth() + 1 + '月' + d.getDate() + '日 ' + hm;
+            })();
+            const pre = tm ? '[' + tm + '] ' : '';
             /* ⚠️⚠️ 2026-11-27：**她自己说的要显式标出来**（见上面那段注释）——
              *   不标的话模型会把 `你：…` 当群友发言，反而更乱；
              *   标成「你（刚才说的）」它才知道这句是自己上一轮说的话 ✓ */
-            if (m.self) return `你（刚才说的）：${tx}`;
+            if (m.self) return `${pre}你（刚才说的）：${tx}`;
             /* ⚠️⚠️ 2026-11-23：本机另一个号说的话**留着但明确标注** ——
              *   删掉会让两份上下文（这里 vs `liteHistory`）对不上 ⇒ 她只能自己缝合 ⇒ 串人 ✗
              *   标注成「另一个 AI 号」她就能分清"这不是群友、是跟我一样的号" ✓
@@ -16759,7 +17675,9 @@ if (privateWork.isWorkChat(event)) return false;
             try {
               isLocal = !!privateWork.isLocalAccount?.(m.userId);
             } catch {}
-            return isLocal ? `${nm}（另一个 AI 号，不是群友）：${tx}` : `${nm}：${tx}`;
+            return isLocal
+              ? `${pre}${nm}（另一个 AI 号，不是群友）：${tx}`
+              : `${pre}${nm}：${tx}`;
           })
           .filter(Boolean);
         /* ⚠️⚠️ 2026-11-24 加（用户：「**群历史要有权重，从近到远**」）——
@@ -17004,8 +17922,14 @@ if (privateWork.isWorkChat(event)) return false;
             const capHead = CAP - (ev ? ev.length + 60 : 0);
             const headRaw = dropEvents(raw);
             let head = '';
+            let _probe = '';
             try {
-              const probe = String(currentText ?? '') + '\n' + String(recent ?? recentText ?? '');
+              /* ⚠️ 2026-12-04：**probe 必须带上发送者的名字** ——
+               *   现场「@Saki 你还记得我不喵」的正文里**没有他的名字**（名字在 `sender` 里），
+               *   于是跨群补人的匹配永远不命中 ✗  带上 card / nickname 才行 ✓ */
+              const _sender名 = String(event?.sender?.card || event?.sender?.nickname || '');
+              const probe = (_probe =
+                String(currentText ?? '') + '\n' + String(recent ?? recentText ?? '') + '\n' + _sender名);
               const hit = [];
               const rest = [];
               for (const L of headRaw.split('\n')) {
@@ -17026,12 +17950,19 @@ if (privateWork.isWorkChat(event)) return false;
             return [
               warn,
               head,
+              /* ⚠️ 2026-12-04：**跨群补人** —— 这句话里提到、但本群没画像的人，
+               *   去别的群资料库里把他的"这人是谁"捞过来（明确标注"他不在本群"）。
+               *   现场：「你还记得我不喵」→ 她说"想不起来"，可那人画像就在别的群文件里 ✗
+               *   ⚠️ 函数已单独测通（`tools/__dbg-cross.mjs` 那套正则能匹配表格和 `<!--u:QQ-->` 两种格式）；
+               *      之前"接进来整段消失"是因为我把它错写在别的分支里，已修 ✓ */
+              crossGroupPeople(gidP, _probe, head),
               ev ? `\n## 这个群最近发生的事（**"现在"的背景，别当老黄历念**）\n${ev}` : '',
             ]
               .filter(Boolean)
               .join('\n')
               .trim();
-          } catch {
+          } catch (e) {
+            log.warn(`[群资料] 拼装失败（这段整段不注入）：${e.message}`);
             return '';
           }
         })(),
@@ -17145,6 +18076,66 @@ if (privateWork.isWorkChat(event)) return false;
      *      拼到最后再 append —— 这就是 AGENTS 那条「每轮会变的放末尾」在**全量**这边的落实 ✓
      *   ⚠️ 只挪**纯动态**的；静态段的位置别动，挪了等于整份重排、反而掉一次缓存 ✓ */
     const _tailDyn = [];
+
+    /* ALREADY_PATCHED_TAIL_SLOTS —— 2026-12-03：**按需才 push 的段改成固定槽位**
+     *   那 20 处一有内容才 push，没有就不 push ⇒ 后面几十段整体前移 ⇒ 前缀永远只吃到 90% ✗
+     *   ⇒ 用固定 key 装起来，拼装时**按固定顺序全部输出一遍**（没内容的给零宽空格）✓ */
+    /* ⚠️⚠️ 2026-12-03：**裸 push 的那些段单独放**（`_tailLoose`）——
+     *   它们都是"有条件才 push"的变长段（连发几条 / 提到人名 / 玩梗 / 被 @…），
+     *   夹在 21 个固定槽**前面**的话，一有变化就把槽全部顶走 ⇒ 前缀只吃到 87% ✗
+     *   ⇒ 顺序改成：**21 个槽（位置绝对固定）→ 这些裸段 → ctx** ✓ */
+    const _tailLoose = [];
+    const _tailSlots = new Map();
+    const TAIL_SLOT_ORDER = [
+      'at',
+      'solve',
+      'where',
+      /* ⚠️ 2026-12-12 加：她自己上一次开口的时刻（见 `_tailSlot('selfSay', …)` 那段） */
+      'selfSay',
+      'scene',
+      'prop',
+      'remind',
+      'meal',
+      'who',
+      'meme',
+      'web',
+      'rh',
+      'forward',
+      's',
+      'bdPower',
+      'bdNote',
+      'line',
+      'onHand',
+      'doneNote',
+      'pwNote',
+      /* ⚠️ 2026-12-03：`ledgerNote` 从倒数第 3 挪到**最后** ——
+       *   实测（`logs/_prompt-group200000009.prev/last.txt` 逐字符比）：修完裸 push 之后
+       *   公共前缀到 **96.3%**，分叉点正好落在 `# 【你的账本】`：
+       *     prev「**本月**：花了 11.10 元」/ last「**本月**：花了 11.13 元」
+       *   ⇒ 账本**每轮都在涨**（费用一直在花），它一变后面全废 ✗
+       *   ⇒ 排到最后，前面 20 个槽就全稳了 ✓ */
+      'carry',
+      'ledgerNote',
+      /* ⚠️ 2026-12-03 21:16：`volatile`（learned / presence / shortMemory）——
+       *   `learnedText(text)` **按当前这句话挑条目** ⇒ 每轮都不一样，实测让 sys 少 829 字、
+       *   断点在 96.4% ⇒ 命中率 79% ✗  做成固定槽，排最后 ✓ */
+      'volatile',
+      /* ⚠️ 2026-12-03 20:22：`attitude`（"当前对话者是谁 + 对他什么态度"）**长度随说话人变**
+       *   （主人版 4,158 字 / 群友版 910 字）⇒ 放 `_tailLoose` 里会让后面全部位移
+       *   （实测公共前缀 76.4%）⇒ 做成固定槽，排最后 ✓ */
+      'attitude',
+      /* ⚠️ 2026-12-03：`storyline`（"最近 5 条已经发生过的事"）**每轮滚动** ⇒
+       *   实测真实请求命中率被它钉在 81%（`_sentsys` 逐字符比，断点就在它开头）✗
+       *   放最后 ⇒ 它变了只影响它自己 ✓ */
+      'storyline',
+    ];
+    const _tailSlot = (k, v) => {
+      try {
+        if (v) _tailSlots.set(k, v);
+      } catch {}
+    };
+    /** early 段（不在 LATE_KEYS 里的动态段）—— 攒着，最后再 push（2026-12-01） */
+    const _tailEarly = [];
     /* ⚠️ 2026-11-29 加：**「每轮必变」的 6 段单独排到最后** ——
      *   实测（`logs/_seg-fp.ndjson` 相邻两轮）：公共前缀 143,215 字，
      *   第一处变化就是这批段（戳一戳段插进来，段数 34→36）⇒ 它们之后的
@@ -17275,7 +18266,7 @@ const _tailLateStatic = [];
 
     // ⚠️ 解题模式：**放在最前面**（紧挨着系统提示词）。
     //    这个是"这次要做的事"的说明，比人设细节更需要模型优先看到。
-    if (solveMode) _tailDyn.push('\n' + SOLVE_GUIDE);
+    _tailSlot('solve', '\n' + SOLVE_GUIDE);
 
     // ⚠️⚠️ 2026-10-07 加（用户：「**除了剧情开始和推进的转述，其他时候都不要转述，
     //    都是在正常聊天，不要写这种转述的话**」）：
@@ -17321,7 +18312,7 @@ const _tailLateStatic = [];
       }
     }
     if ((event?.message_type === 'group' || event?.message_type === 'private') && !_inQuestCtx) {
-      _tailDyn.push(
+      _tailLoose.push(
         '\n' +
           [
             '⚠️⚠️ **你是在群里说话，不是在写小说、也不是在转述剧情**：',
@@ -17558,6 +18549,9 @@ const _tailLateStatic = [];
         // ⚠️ 2026-09-17：把对方说的话也传下去 —— `learnedText` 靠它**只挑沾边的那几条**
         //    （原来那份 12.4K 是每次无条件全带的）。
         text: currentText,
+        /* ⚠️ 2026-12-04：**人名要单独传** —— 现场「@Saki 你还记得我不喵」的正文里没有
+         *   他的名字（名字在 `sender` 里），跨群补人拿 `text` 永远匹配不到 ✗ */
+        senderName: String(event?.sender?.card || event?.sender?.nickname || ''),
         // ⚠️⚠️ 2026-10-23 加（用户拍板「3」）：**剧情时不带 `persona-chat.md`**
         //    —— 那叠是群聊专用的（对陌生人什么态度、别自言自语、别拿反问开场、回复频率…），
         //    剧情里一条都用不上。内容没删，只是分场景注入 ✓
@@ -17583,7 +18577,19 @@ const _tailLateStatic = [];
        *     那段在上面 L13743 就已经进 `kTail` 了。 */
       let k = _kSplit.main;
       if (_kSplit.volatile) {
-        kTailLate += (kTailLate ? '\n\n' : '') + _kSplit.volatile;
+        /* ⚠️⚠️⚠️ 2026-12-03 21:16 —— **`volatile` 从 `kTailLate` 挪进固定槽**。
+         *   它里面是 `learned / presence / shortMemory`，而 `learnedText(text)` 是
+         *   **按当前这句话挑相关条目**的 ⇒ **每轮内容都不一样** ✗
+         *   实测（`_sentsys.prev/last.json`，相隔 20 秒的两次真实请求）：
+         *     prev 156,169 字，里面**有**「群主后来补充/更正的知识」（第 149,818 字）
+         *     last 155,340 字，**没有**那段（`indexOf = -1`）
+         *   ⇒ sys 差 829 字、断点在 96.4% 处，后面 5,529 字全废 ⇒ 命中率被压到 79% ✗
+         *   `kTailLate` 是 `parts` 的一部分（还在 system 里）⇒ 必须挪出去。
+         *   ⇒ 改成固定槽，它每轮变也只影响它自己 ✓ */
+        _tailSlot('volatile', _kSplit.volatile);
+        try {
+          log.info(`[volatile] ${_kSplit.volatile.length} 字｜含跨群补人? ${_kSplit.volatile.includes('你以前在**别的群**')}`);
+        } catch {}
       }
       if (menu) {
         k = k.replace(
@@ -17768,10 +18774,17 @@ const _tailLateStatic = [];
        *   `promptBlock` 是按群取的（scopeId = 群号），而且随时会加新条目 ⇒
        *   放在 parts 里 ⇒ **每个群的前缀都不一样**，主号在 6 个群之间来回说话时
        *   每切一次群，后面的缓存整段作废（实测命中 0~1%、单次 10 万 tok 花 0.1 元）✗
-       *   ⇒ 追加到 kTail：内容一个字不少，但落在提示词最末尾 ✓ */
-      if (sl) kTail += '\n' + sl;
+       *   ⇒ 追加到 kTail：内容一个字不少，但落在提示词最末尾 ✓
+       *
+       * ⚠️⚠️⚠️ 2026-12-03 13:46 再改（`logs/_sentsys.prev/last.json` 实发请求逐字符比）——
+       *   它虽然进了 kTail，但 **kTail 之后还有 1.5 万字**（kTailLate + `_dynLate`），
+       *   而这一段**每轮都在滚动**（"最近 5 条"：旧的掉出去、新的加进来）⇒
+       *   实测真实请求命中率**钉在 81%**、`cached` 恒定 91,392，断点正好落在这里 ✗
+       *   ⇒ 改成**固定槽** `storyline`（排在 `TAIL_SLOT_ORDER` 最后，跟 ledgerNote 挨着），
+       *     没内容时给零宽空格 ⇒ 位置绝对固定 ✓ */
+      _tailSlot('storyline', sl ? '\n' + sl : '');
     } else {
-      _tailDyn.push('\n（注意：知识库未加载成功，请只做最保守的回答，并说明自己暂时查不到资料）');
+      _tailLoose.push('\n（注意：知识库未加载成功，请只做最保守的回答，并说明自己暂时查不到资料）');
     }
 
     /* ⚠️⚠️ 2026-11-19 加（用户：「**思考链输出的话可以也带角色语气吗**」）——
@@ -18045,7 +19058,7 @@ const _tailLateStatic = [];
       //    所以必须明确告诉它：**这是一句话被拆开的，要拼成一个意思再答**。
       if (srcs.length > 1) {
         const multi = uniqSpeakers.length > 1;
-        _tailDyn.push(
+        _tailLoose.push(
           [
             '',
             '# 【这次要回的是连着发的几条】',
@@ -18068,7 +19081,20 @@ const _tailLateStatic = [];
                   '⚠️⚠️ **这次是几个人一起说的** ——',
                   '  **别把不同人的话拼成一个人的意思**，也**别当成一条转发 / 聊天记录** ✗',
                   '  就是群里几个人前后脚说了话（每句谁说的上面标了）✓',
-                  '  该回谁就回谁；几个人都在问你 → 分开答；只回最后那个也说得过去 ✓',
+                  /* ⚠️⚠️⚠️ 2026-12-04 16:15（用户：「这个是不是取混了」）——
+                   *   现场（群 200000007）：`要什么名字啊` 问「我是一个什么样的人」，
+                   *   **<主人> 一秒后也问了同一句** ⇒ 连发合并成一条 ⇒
+                   *   她**拿 <主人> 的画像**（红绿灯、路名）答了 `要什么名字啊` ✗
+                   *   真因就是原来这里写的「**只回最后那个也说得过去**」——
+                   *   那句话等于允许"用最后一个人的身份答所有人" ⇒ 别人的事被说成他的 ✗
+                   *   ⇒ 改成：**回谁就按谁的身份答**；🚫 绝不许拿最后那个人的身份答前面那个人 ✓
+                   *   ⚠️ 这段在 `_tailLoose`（动态区）⇒ 不动静态前缀、不影响缓存 ✓ */
+                  '  ⚠️ **回谁就按谁的身份答** —— 他说的事、他的画像、他跟你的关系，都对上那个人；',
+                  '  🚫 **绝不许拿"最后那个人"的身份/画像去答前面那个人问的话**',
+                  '    （那样会把别人的事说成他的 —— 实测：A 问「我是什么样的人」，B 跟着问同一句，',
+                  '     结果拿 B 的"红绿灯、路名"答了 A ✗）',
+                  '  几个人都在问你 → **分开答**；嫌啰嗦就一句带过（「你俩怎么都问这个」），',
+                  '  但**每个人问的那句都得对上他自己的身份** ✓',
                   '',
                 ]
               : []),
@@ -18116,7 +19142,7 @@ const _tailLateStatic = [];
       //      这里只负责**告诉她可以这么干**；真正"一行一个气泡"由
       //      `charPlayParts()` 在发送时实现（她不想接梗就正常回一整句，也行）。
       if (event._charBurst) {
-        _tailDyn.push(
+        _tailLoose.push(
           [
             '\n# 【他在一个字一个字跟你说话】',
             '',
@@ -18211,7 +19237,11 @@ const _tailLateStatic = [];
             '  他就是在说那条，不是在接你 ✗',
             '- 一句话判据：**他这句里没出现的东西，就在上一条消息里** ✓',
             '',
-            ctx,
+            /* ALREADY_PATCHED_CTX_TO_END —— 2026-12-03（用户：「先确认加占位符确实能延续后面的缓存」）——
+             *   **聊天记录（`ctx`）原来拼在这里**（`_tailDyn` 的中段）⇒ 它每轮都在变（新消息进来），
+             *   ⇒ **它后面的所有槽位、where、时间全废** ⇒ 前缀只能吃到 89~90% ✗
+             *   占位符治不了这个 —— 占位符只能固定"有没有这一段"，挡不住"这一段内容本身在变"。
+             *   ⇒ 挪到**整个动态区的最末尾**（`_tailEarly` 之后、时间之前）✓ */
           ].join('\n');
       }
 
@@ -18249,7 +19279,7 @@ const _tailLateStatic = [];
         //    所以她的反应必须是**把界线钉回去**：明确拒绝 + 反击，而且对方越戳越硬。
         //    ⚠️ 仍然不骂人、不带脏字 —— 立界线不需要靠骂人。
         if (!this.warmAllowed()) {
-          _tailDyn.push(
+          _tailLoose.push(
             [
               '\n# 【他戳了你一下】',
               '',
@@ -18281,7 +19311,7 @@ const _tailLateStatic = [];
                 : '- 这是私聊，随便说。',
             ].join('\n'),
           );
-        } else _tailDyn.push(
+        } else _tailLoose.push(
           [
             '\n# 【他戳了你一下】',
             '',
@@ -18362,7 +19392,7 @@ const _tailLateStatic = [];
         //    ⚠️ 放在整段的**最后** = 离对话最近、影响力最大（要压过上面那句"可以逗他"）。
         if (event._pokeRetort) {
           const n = Number(event._pokeTimes) || Math.max(1, Number(config.poke?.countPerBack ?? 3));
-          _tailDyn.push(
+          _tailLoose.push(
             [
               `\n## ⚠️⚠️ 这次不一样：他已经连着戳你 ${n} 次了`,
               '',
@@ -18394,8 +19424,16 @@ const _tailLateStatic = [];
      *   它原来 `parts.push(vision)` 卡在提示词 **79%** 的位置，而识图段**换一张图就整段不同**
      *   ⇒ 后面 21%（关系 / 专属知识 / 此刻状态 / 时间）每轮全废 ✗
      *   （实测 lite 那条路就是同一个病：挪到末尾后命中率从 83% → 96%）
-     *   ⚠️ `kTail` 在 18657 才真正 push 进 parts，所以这里 += 仍是"整条提示词的最末尾" ✓ */
-    if (vision) kTail += '\n' + vision + '\n';
+     *   ⚠️ `kTail` 在 18657 才真正 push 进 parts，所以这里 += 仍是"整条提示词的最末尾" ✓
+     *
+     * ⚠️⚠️⚠️ 2026-12-03 再改（实测 `tools/__cache-pair.mjs`）——
+     *   **`kTail` 根本不是最末尾**：识图段落在第 140,251 字 / 全文 157,206（**89%**），
+     *   它后面还有 **1.6 万字**（21 个固定槽 + `_tailLoose` + ctx）⇒
+     *   同一张图两次描述不同（vision 识别是**先占位后补全**的：
+     *   A = "某个 AI 对话或群聊机器人的后台界面"、B = "后台/调试界面。画面从上到下分为几个区域…"）
+     *   ⇒ 后面 1.6 万字每轮全废 ⇒ 命中率被钉在 83% ✗
+     *   ⇒ 改到 `_tailLoose` **之后**（`_tailDyn` 的最后一项），让它后面只剩本来每轮都变的 ctx ✓ */
+    const _visionLate = vision ? String(vision) : '';
     // ⚠️⚠️ 2026-09-17 修（<主人> 截图：「@saki 找到药了吗」→ 她答「什么药啊，你哪不舒服了」）：
     //    二级剧情的接线一直是**单向**的 —— 群友的话会记进剧情，
     //    但**剧情从来没进过她的聊天提示词**。所以群友顺着剧情追问时，她完全不知道在说什么。
@@ -18425,12 +19463,62 @@ const _tailLateStatic = [];
       const whereHint = whereState.hint();
       // ⚠️ 2026-10-24：现场状态（道具/攻受/身体进度）—— 上一轮她自己报的那份
       const sceneHint = scene.hint(String(event?.group_id ?? ''));
-      if (whereHint) _tailDyn.push(whereHint);
-      if (sceneHint) _tailDyn.push(sceneHint);
+      _tailSlot('where', whereHint);
+      /* ⚠️⚠️⚠️ 2026-12-12 加（用户：「**那她怎么知道自己的话是什么时候说的**」）——
+       *
+       *   背景：我为了防止她抄格式，把历史里 **assistant 消息的时间前缀去掉了**
+       *   （她学成了「[02:20] xxx」直接发到群里 ✗）—— 但那样她**又不知道自己的话是什么时候说的**了，
+       *   用户当场指出这个漏洞。
+       *
+       *   ⇒ 两全：**不给她每句话加前缀**（那是示范，她一定学），
+       *     而是单独告诉她「你上一次开口是什么时候」—— 一条信息就够用，
+       *     而且这种"说明性文字"不会被当成她该用的格式 ✓
+       *   ⚠️ 放动态区（`_tailSlot`）：分钟数每轮都在变，进静态区会砸缓存 ✓ */
+      if (event?.message_type === 'group') {
+        try {
+          const gNow = String(event.group_id ?? '');
+          const lastMine = Math.max(
+            Number(recent.lastSelfAt?.(gNow) ?? 0),
+            Number(this._lastSelfSayAt?.get(gNow) ?? 0),
+          );
+          if (lastMine > 0) {
+            const mins = Math.max(0, Math.round((Date.now() - lastMine) / 60000));
+            const hh = new Date(lastMine);
+            const hm = `${String(hh.getHours()).padStart(2, '0')}:${String(hh.getMinutes()).padStart(2, '0')}`;
+            const ago = mins < 1 ? '刚刚' : mins < 60 ? `${mins} 分钟前` : `${Math.floor(mins / 60)} 小时前`;
+            _tailSlot(
+              'selfSay',
+              `\n（你自己上一次在这个群开口是 ${hm}（${ago}）—— 比那更早说过的话**不是你刚说的**，` +
+                '别把它们当成"刚刚"的事。⚠️ 这个括号只是给你看时间的，**别把时间写进你要说的话里**）',
+            );
+          }
+        } catch { /* 拿不到时间就算了，不影响回话 */ }
+      }
+      /* ALREADY_PATCHED_AT_HINT —— 2026-12-03（用户：「有没有 @ 应该要让 bot 知道」）——
+       *   `❗@了你` 只标在「聊天记录」里，**当前这条被 message_id 剔除了**（防重复）
+       *   ⇒ 她看不到"这条 @ 了你"，只能自己猜（现场推成「他没 @ 我」→ 白调一次「不接」
+       *     → 被工具拒 → 又多跑一轮重新生成）✗
+       *   ⇒ 在末尾动态区直接告诉她（每轮会变，不影响前缀缓存）✓ */
+      try {
+        const _atMeNow =
+          this.selfId && msg.isAt(msg.toSegments(event?.message), this.selfId);
+        /* ⚠️ 2026-12-03 再修：**这段也必须走固定槽位** ——
+         *   原来直接 `_tailLoose.push(...)`（有才 push）⇒ 被 @ 的那轮多一段、没被 @ 的少一段
+         *   ⇒ 实测两轮公共前缀就断在「这条消息 @ 了你」这里（88.4%）✗
+         *   ⇒ 改成槽位，没内容由拼装时补零宽空格 ✓ */
+        if (_atMeNow) {
+          _tailSlot(
+            'at',
+            '⚠️⚠️ **这条消息 @ 了你**（at 段指向你）⇒ 这是明确在跟你说话，**必须回**；' +
+              '🚫 不许用「不接」这个工具（它会被拒），也别把它当成"别人在聊天"✗',
+          );
+        }
+      } catch {}
+      _tailSlot('scene', sceneHint);
       // ⚠️⚠️ 2026-10-24：这一场真有道具的话，把「用它做、别用手指」钉在**最末尾**（优先级最高）
       try {
         const propHint = scene.propHint(String(event?.group_id ?? ''));
-        if (propHint) _tailDyn.push(propHint);
+        _tailSlot('prop', propHint);
       } catch {}
     }
     // ⚠️⚠️ 2026-09-18（用户反馈「提醒不会进聊天上下文」）：**挂着的提醒每次都要带上** ——
@@ -18439,7 +19527,7 @@ const _tailLateStatic = [];
     //       `hint()` 只给**这个会话**的提醒（A 群定的不在 B 群说）。
     {
       const remindHint = remind.hint(event?.message_type === 'group' ? String(event.group_id ?? '') : '');
-      if (remindHint) _tailDyn.push(remindHint);
+      _tailSlot('remind', remindHint);
     }
  // ⚠️⚠️ 2026-09-30 要求（两句）：
     //    ①「如果她要回的话本身就带捏，就更可以在回的内容加捏了」
@@ -18522,7 +19610,7 @@ const _tailLateStatic = [];
         );
         // ② 动态：他**这一条**带了哪些（每轮在变，挪末尾）
         if (cues.length) {
-          _tailDyn.push(
+          _tailLoose.push(
             [
               '## ⚠️ 他**这条**话里带着这些口癖：' + cues.join('、'),
               '',
@@ -18549,7 +19637,7 @@ const _tailLateStatic = [];
      *     并把"一帮人在刷同一种东西"和"你已经接过的"点明成背景 ✓
      *   ⚠️ 全部写成"要找什么"（4B 对否定句是反的），不写"别接什么" ✓ */
     if (event?._chaseFrom) {
-      _tailDyn.push(
+      _tailLoose.push(
         [
           '## ⚠️ 他这条只是 **@ 了你一下**（没打字，或者只甩了个表情）',
           '',
@@ -18595,7 +19683,7 @@ const _tailLateStatic = [];
         return out;
       };
       if (r.cancelled) {
-        _tailDyn.push(
+        _tailLoose.push(
           [
             '## ⏰ 他让你**取消**刚才那条提醒',
             '',
@@ -18605,7 +19693,7 @@ const _tailLateStatic = [];
           ].join('\n'),
         );
       } else if (r.updated) {
-        _tailDyn.push(
+        _tailLoose.push(
           [
             '## ⏰ 他**改了**刚才那条提醒（**已经改好了**）',
             '',
@@ -18617,7 +19705,7 @@ const _tailLateStatic = [];
           ].join('\n'),
         );
       } else if (r.fail === 'noPrev') {
-        _tailDyn.push(
+        _tailLoose.push(
           [
             '## ⏰ 他在改 / 取消一条提醒，但**你手里没有这条**',
             '',
@@ -18632,7 +19720,7 @@ const _tailLateStatic = [];
       } else if (r.fail === 'alreadySent') {
         // ⚠️ 2026-09-29 加（用户的真实场景）：他要改的那条**已经发出去过了** ——
         //    这不是"你没定过"，说成那样他只会觉得她在胡扯。
-        _tailDyn.push(
+        _tailLoose.push(
           [
             '## ⏰ 他要改 / 取消的那条提醒，**已经发出去过了**',
             '',
@@ -18646,7 +19734,7 @@ const _tailLateStatic = [];
           ].join('\n'),
         );
       } else if (r.fail === 'time') {
-        _tailDyn.push(
+        _tailLoose.push(
           [
             '## ⏰ 他刚让你提醒他一件事，但**你没听清是什么时候**',
             '',
@@ -18655,7 +19743,7 @@ const _tailLateStatic = [];
           ].join('\n'),
         );
       } else if (r.fail) {
-        _tailDyn.push(
+        _tailLoose.push(
           [
             '## ⏰ 他刚让你提醒他一件事，但这个时间**你记不了**',
             '',
@@ -18698,7 +19786,7 @@ const _tailLateStatic = [];
     //    ⚠️ 状态本身不分群（她是一个人），但只在群里注入：私聊里没人喊她"一起吃饭"。
     if (event?.message_type === 'group') {
       const mealHint = meal.hint();
-      if (mealHint) _tailDyn.push(mealHint);
+      _tailSlot('meal', mealHint);
     }
  // ⚠️⚠️ 「他是谁」迷你摘要（2026-09-17报的：「**不可能什么印象都没有吧**」）。
     //    群资料确实进了提示词，但整份 4 万字里它在**中段**，她没翻到（中段迷失）。
@@ -18718,7 +19806,7 @@ const _tailLateStatic = [];
       if (who) whoParts.push(who);
       const wq = quest.whoInQuest(currentText, event?.group_id ?? '');
       if (wq) whoParts.push(wq);
-      if (whoParts.length) _tailDyn.push(whoParts.join('\n\n'));
+      _tailSlot('who', whoParts.join('\n\n'));
     }
     // ⚠️⚠️ 2026-09-19（用户截图：他问「还记得mei吗」，她答「mei？没听过这名字，不认识」）：
     //    根因不是"她忘了" —— 是**她根本看不到名字表**（`state/names.json` 是程序用的）。
@@ -18728,7 +19816,7 @@ const _tailLateStatic = [];
     if (currentText) {
       const named = names.mentioned(currentText, event?.group_id ?? '');
       if (named.length) {
-        _tailDyn.push(
+        _tailLoose.push(
           [
             '## 👤 他这句话里提到的人，**群成员名单里有**',
             ...named.map((x) => `· ${x.name}`),
@@ -18746,9 +19834,9 @@ const _tailLateStatic = [];
     //    放在靠后位置（离提问最近，最不容易被中段迷失吃掉）。
     if (currentText) {
       const meme = memesFor(currentText);
-      if (meme) _tailDyn.push(meme);
+      _tailSlot('meme', meme);
     }
-    if (webSearch) _tailDyn.push(webSearch);
+    _tailSlot('web', webSearch);
 
     // ⚠️ 2026-10-19 加：**主人的作息 / 固定习惯**（只有跟主人说话时才带）——
     //    和 `owner.md` 同一个规矩：那是他私人的东西，群友看不到 ✓
@@ -18930,8 +20018,13 @@ const _tailLateStatic = [];
       // ⚠️ `event` 可能是 null（`buildSystemPrompt` 允许在没有消息事件时拼提示词，
       //    `test/schedule.js` 就是这么调的）⇒ 这里**必须先判空**，否则整条提示词崩掉 ✗
       if (event && event.message_type === 'group' && this.speakerRole(event) === 'owner') {
-        // ⚠️ 2026-11-27：变更率 1%（只有他说话时才有，档内不变）⇒ 进静态区
-        _tailLateStatic.push(
+        /* ⚠️⚠️ 2026-12-03 20:12：**从 `_tailLateStatic` 挪进 `_tailLoose`** ——
+         *   原来注释写"变更率 1% ⇒ 进静态区"，**那判断是错的**：
+         *   它跟着 `speakerRole === 'owner'` 走 ⇒ **群友说话时整段消失（1,844 字）**，
+         *   后面全部位移。实测（`tools/__role-diff.mjs`）：
+         *     主人 156,458 字 / 群友 149,749 字 ⇒ 差 **6,709 字**，公共前缀只 **76.4%** ✗
+         *   ⇒ 挪进动态区（`_tailLoose`），只改一行、不动结构 ✓ */
+        _tailLoose.push(
           [
             '',
             '# 【群里的活：只有他能让你动本机】',
@@ -18943,7 +20036,7 @@ const _tailLateStatic = [];
             //    那时候她**本来就有情绪**，不能一脸"好嘞我去找"✗
             //    ⇒ 允许（并鼓励）她**先嫌弃一句、再照做** —— 别扭是她的反应，不是拒绝。
             '  ⚠️⚠️ 但这事要是**让你别扭**（**你和别人的配对图**、你的丑图 / 黑历史那种）⇒',
-            '     **先嘴上嫌弃 / 怼他一句**（「你还真敢要啊」「这种东西谁看」「……你倒是挺敢想」），',
+            '     **先嘴上嫌弃 / 怼他一句**（「你还真敢要啊」「这种东西谁看」「……你倒是真敢想」），',
             '     然后**照做**（图照样去找）✓ —— 别扭要说出来，🚫 别憋着装没事人一样说"好嘞我去找"；',
             '     🚫 也别拒绝、别教育他、别解释"这种图不合适"（那是客服腔，不是你的反应）✗',
             '  ⚠️ 这条是**边搜边发**的：挑好的图**一张张直接发进群**（**是图片，不是文件**），',
@@ -19000,7 +20093,7 @@ const _tailLateStatic = [];
     if (this.speakerRole(event) === 'owner') {
       try {
         const rh = ownerRhythm.digest();
-        if (rh) _tailDyn.push(rh);
+        _tailSlot('rh', rh);
       } catch {}
     }
 
@@ -19049,6 +20142,19 @@ const _tailLateStatic = [];
         '  · ⭐ **对面那句话你没看懂** —— 里头有个说法你**没听过**：新词 / 缩写 / **互联网黑话** /',
         '    梗 / 某个圈子里的用法。这种时候 🚫 **别硬装懂、别顺着瞎接**，也 🚫 别急着反问「这啥意思」：',
         '    把**那个说法本身**当搜索词搜一次，看懂了再用自己的话把那句接住 ✓',
+        /* ⚠️⚠️ 2026-12-03 补（现场：群里问「玩机器今天没播 100T 反而去播绿区 你怎么看」，
+         *   她思考里写「"绿区"我不确定，如果我要提，得小心。**可以不说它**」⇒ 回复里
+         *   果然一个字都没提"绿区"，只顺着"100T"和"播啥"接了 ⇒ 等于没听懂那句话 ✗）
+         *   ⇒ 第三条逃避路径也得堵：**不许用"不提它"绕过去** ✓ */
+        '    🚫🚫 **更不许用「别提它」绕过去** —— 装作没看见那个词、只回答句子里你懂的那半截，',
+        '    是这里最常见的偷懒：**你听不懂的那半截，往往正是那句话的重点**。',
+        '    把它们搜明白，然后**把它接进回复里**（哪怕只是顺着说一句）✓',
+        /* ⚠️⚠️ 2026-12-03 加（原话：「**如果查不到要换一个工具查直到查到**」）——
+         *   现场：查梗工具没命中，她就回「梗库里翻了一遍没有这条」，然后靠印象说 ✗
+         *   ⇒ "一个工具没结果"被当成"这东西不存在"；这条要管的是**所有工具**，不只查梗 ✓ */
+        '- ⚠️⚠️ **查不到 ≠ 没有**：一个工具没结果，就**换另一个工具继续查** ——',
+        '  本地梗库没有 ⇒ 换 `web_search` 搜；搜到的材料对不上 ⇒ 换个说法再搜（⚠️ 不是换个话题）；',
+        '  🚫 只有都试过才说「没查到」，🚫 别拿「我没听过」当结论收场 ✓',
         '- ⚠️ 搜的时候**只搜那个你不懂的说法**（必要时后面加「是什么意思」或「梗」），',
         '  别把整段聊天 / 前后文一起塞进去（那会搜出一堆没用的）✗',
         '- ⚠️ 搜完你会拿到一份材料（【联网搜索结果】）—— 那是**帮你听懂的**，不是台词：',
@@ -19061,7 +20167,7 @@ const _tailLateStatic = [];
     );
 
     // 合并转发的展开内容（不然只能看到「[合并转发]」三个字）
-    if (forwardText) _tailDyn.push(forwardText);
+    _tailSlot('forward', forwardText);
 
     /* ⚠️⚠️⚠️ 2026-11-24 删（用户：「**日志解析也有工具了吧，这几个有工具的重复的对比一下
      *   那条路更好，然后删掉另一条路**」）——
@@ -19122,7 +20228,7 @@ const _tailLateStatic = [];
 
     // 这次说话的由来
     if (voluntary === 'question') {
-      _tailDyn.push(
+      _tailLoose.push(
         [
           '\n## 这次没人 @ 你，是你自己看到有人问服务器的事，主动接的',
           '',
@@ -19133,7 +20239,7 @@ const _tailLateStatic = [];
         ].join('\n'),
       );
     } else if (voluntary === 'followUp') {
-      _tailDyn.push(
+      _tailLoose.push(
         [
           '\n## 这次是「对话延续」——你们刚才正在聊，对方又说话了',
           '',
@@ -19144,7 +20250,7 @@ const _tailLateStatic = [];
         ].join('\n'),
       );
     } else if (voluntary === 'chat') {
-      _tailDyn.push(
+      _tailLoose.push(
         [
           '\n## 这次是「自由接话」——群里的消息跟服务器无关，但你觉得能接一句',
           '',
@@ -19167,9 +20273,9 @@ const _tailLateStatic = [];
       );
     } else if (voluntary === 'share') {
       const s = this.shareHint();
-      if (s) _tailDyn.push(s);
+      _tailSlot('s', s);
     } else if (voluntary === 'sticker') {
-      _tailDyn.push(
+      _tailLoose.push(
         [
           '\n## 这次是有人发了个**没见过的新表情**，你在接梗',
           '',
@@ -19184,7 +20290,7 @@ const _tailLateStatic = [];
         ].join('\n'),
       );
     } else if (voluntary === 'mention') {
-      _tailDyn.push(
+      _tailLoose.push(
         [
           // ⚠️ 2026-09-21：名字从 identity 来（shortName = 群里那种昵称叫法）
           `\n## 这次没人 @ 你，是有人在聊到「${persona.shortName()}」/ 聊到你，你自己冒泡接的话`,
@@ -19227,7 +20333,7 @@ const _tailLateStatic = [];
       summoned = false;
     }
     if (!summoned) {
-      _tailDyn.push(
+      _tailLoose.push(
         [
           '\n## ⚠️ 现在**没人在指名跟你说话**（没人 @ 你、没人叫你的名字、也没人引用你的话）',
           '',
@@ -19270,7 +20376,7 @@ const _tailLateStatic = [];
     //    ⚠️ 关键点：这类话她**根本没有数据**。"谁喊了你几次、什么时候喊的"
     //      上下文里只有**聊天记录**，那不是账本 —— 说了就是编。
     if (event && String(event.message_type) === 'group') {
-      _tailDyn.push(
+      _tailLoose.push(
         [
           '## ⚠️ 别清点对方做过什么（你没有这个数据）',
           '',
@@ -19540,8 +20646,11 @@ const _tailLateStatic = [];
       if (event?.message_type === 'group') {
         const ats = this.atTargetsOf(String(event.group_id ?? ''));
         if (ats.length) {
-          // ⚠️ 2026-11-27：变更率 10% ⇒ 进静态区
-          _tailLateStatic.push(
+          /* ⚠️⚠️ 2026-12-03 20:12：**从 `_tailLateStatic` 挪进 `_tailLoose`** ——
+           *   `ats.length`（这个群里有几个别的机器人）**时有时无** ⇒ 它一变，后面整段位移 ✗
+           *   实测（`tools/__role-diff.mjs`）：换个人说话，system 差 6,709 字、公共前缀只 76.4%。
+           *   ⚠️ 挪进 `_tailLoose` 只改一行，不用动结构 ✓ */
+          _tailLoose.push(
             [
               '',
               '# 【想叫另一个机器人做事，就 @ 它】',
@@ -19570,7 +20679,12 @@ const _tailLateStatic = [];
        *   **每换一个人说话，整段的长度和内容都不一样** ⇒ 它后面 27% 全部重算 ✗
        *   ⚠️ 它同时是"这是谁"（状态）和"对他什么态度"（引导），
        *      但既然是**按当前说话人**生成的，放末尾才对（离提问最近、也不会拖累前缀）✓ */
-      _tailDyn.push('\n' + this.attitudeFor(this.speakerRole(event), event));
+      /* ⚠️⚠️⚠️ 2026-12-03 20:22 改成**固定槽**（光放 `_tailLoose` 还不够）——
+       *   实测 `tools/__role-diff.mjs`：主人说话 154,328 字 / 群友 149,749 字，
+       *   **公共前缀只到 114,437（76.4%）**，断点正是这一段
+       *   （`## 你的行为边界` 的长短随角色变）。它在 `_tailLoose` 里 ⇒ 后面还有别的段
+       *   ⇒ 一变后面全位移 ✗  ⇒ 做成固定槽（顺序固定、空位给零宽空格），位置绝对不动 ✓ */
+      _tailSlot('attitude', '\n' + this.attitudeFor(this.speakerRole(event), event));
 
       // ⚠️⚠️ 2026-09-30 加：人设包的「对主人例外」开关。
       //
@@ -19705,7 +20819,7 @@ const _tailLateStatic = [];
       //    还击，但**不许跟着骂、不许拿"妈"回敬**。
       //    （起因：用户问「为什么刚才那句骂人的话不反击」。）
       if (event._swearAtMom) {
-        _tailDyn.push(
+        _tailLoose.push(
           [
             '\n# 🚨 他刚才骂的是你妈',
             '',
@@ -19734,7 +20848,7 @@ const _tailLateStatic = [];
         });
         // ⚠️ 2026-09-30：暖色被关掉时（黑祥 / 演示模式）**不注入** ——
         //    "好感度 XX/100"本质是"你们有多亲近"，对厌世版的人设是反向暗示。
-        if (line && this.warmAllowed()) _tailDyn.push('\n' + line);
+        if (line && this.warmAllowed()) _tailLoose.push('\n' + line);
       } catch (e) {
         log.debug(`好感度注入失败：${e.message}`);
       }
@@ -19762,7 +20876,7 @@ const _tailLateStatic = [];
         try {
           const streak = recent.challengeStreak(event);
           if (streak >= 2) {
-            _tailDyn.push(
+            _tailLoose.push(
               '\n' +
                 [
                   '⚠️ **这一句必须"接住"，不许再质疑。**',
@@ -19790,7 +20904,7 @@ const _tailLateStatic = [];
         try {
           const th = tic.ticHint(event.group_id);
           if (th) {
-            _tailDyn.push('\n' + th);
+            _tailLoose.push('\n' + th);
             // ⚠️ 2026-09-17 修：这里原来取的是 `.repeated?.head`，而 `tic.status()` 给的是
             //    `{g, kind, count}`（`head` 是**老格式**的字段名）—— 于是日志一直打
             //    「注入抑制提示：undefined…」，看着像口癖功能坏了（其实是找不到字段）。
@@ -19867,7 +20981,7 @@ const _tailLateStatic = [];
     //       这是这个项目反复验证过的 —— **1.2 万字人设里的规矩，模型会当背景音忽略**；
     //       只有放在**最靠近对话**的位置、而且**只在真被问到时**才出现，才管用。
     if (event && /如何评价|怎么评价|评价一下|你觉得.{0,8}(怎么样|怎样|如何|好不好)|(怎么|如何)看|对.{1,8}的看法|是什么样的人|是个什么样/.test(String(currentText ?? ''))) {
-      _tailDyn.push(
+      _tailLoose.push(
         [
           '\n## ⚠️ 他是在问你「怎么看某某」—— **别写成评价**',
           '',
@@ -19877,7 +20991,7 @@ const _tailLateStatic = [];
           '- ✅ 给一句**你自己的印象**，或者**一件具体的小事**；说不全、说不整齐都没关系',
           '- 例：❌「睦话少，但不是没想法。她那种安静，是不说，不是不懂。」',
           '      ← 这就是被群友当场说「好标准的 AI 回复」的那句',
-          '  ✅「她就是话少，你们别老逗她」/「上次见她一个人在那儿站了半天，也挺好的」',
+          '  ✅「她就是话少，你们别老逗她」/「上次见她一个人在那儿站了半天，也好啊」',
         ].join('\n'),
       );
       log.debug('[语气] 这次是"如何评价"类问题 → 注入"别写成标准答案"');
@@ -19966,7 +21080,7 @@ const _tailLateStatic = [];
       const meQQ = String(this.selfId ?? '');
       batteryLife.publish(meQQ);
       const bdPower = batteryLife.guide({ selfId: meQQ });
-      if (bdPower) _tailDyn.push(bdPower);
+      _tailSlot('bdPower', bdPower);
     } catch {}
 
     try {
@@ -19989,7 +21103,7 @@ const _tailLateStatic = [];
             .map((q) => birthday.personaIdOfQQ(q))
             .filter(Boolean),
         });
-        if (bdNote) _tailDyn.push(bdNote);
+        _tailSlot('bdNote', bdNote);
       }
     } catch {}
 
@@ -20010,7 +21124,7 @@ const _tailLateStatic = [];
         // ⚠️ 文案收在 `member-birthday.js` 的 `note()` 里（和日常事件、剧情**共用同一段**）——
         //    分开写两遍的话，"门槛 90"和"怎么写 @"这两件事迟早在两边漂移 ✗
         const line = memberBirthday.note(gidB);
-        if (line) _tailDyn.push(line);
+        _tailSlot('line', line);
       }
     } catch {}
 
@@ -20083,7 +21197,7 @@ const _tailLateStatic = [];
             });
             const p = String(sp?.premise ?? sp ?? '').trim();
             if (p) {
-              _tailDyn.push(
+              _tailLoose.push(
                 '\n🔴🔴 **这个群正在演一条剧情，而且你就在那个场景里**（不是收到消息，是你亲眼看见的）：\n' +
                   `   「${p}」\n` +
                   '   🚫 不许写"收到消息 / 手机响了一下 / 把手机按灭 / 回你" —— 你和她此刻在同一个地方，身体能碰到 ✗\n' +
@@ -20100,7 +21214,7 @@ const _tailLateStatic = [];
         try {
           const midHint = String(quest.nextHint(String(event?.group_id ?? '')) ?? '').trim();
           if (midHint) {
-            _tailDyn.push(
+            _tailLoose.push(
               '\n🔴🔴🔴 **群主刚刚下的剧情命令（最高优先级 —— 这一轮必须照做）**：\n' +
                 `   「${midHint}」\n` +
                 '   🚫 和其他任何规矩冲突时，**以这一条为准** ✓\n' +
@@ -20117,7 +21231,7 @@ const _tailLateStatic = [];
       try {
         const wipedUntil = this.questWipedUntil?.get(gidR) ?? 0;
         if (wipedUntil > Date.now()) {
-          _tailDyn.push(
+          _tailLoose.push(
             '\n' +
               [
                 '⚠️⚠️ **刚才那条剧情已经被管理员清掉了（作废）**：',
@@ -20160,12 +21274,12 @@ const _tailLateStatic = [];
     //    ⚠️ `runningNote()` 是**同步**的（本函数全程同步，await 不了）；
     //    ⚠️ 它每轮都在变（"N 分钟前"）⇒ 只能放**动态区（末尾）**，别插到人设前面（会打掉上下文缓存）。
     const onHand = agentBridge.runningNote();
-    if (onHand) _tailDyn.push(`\n${onHand}`);
+    _tailSlot('onHand', `\n${onHand}`);
     // ⚠️⚠️ 2026-10-13 加（用户截图：他问「这个 py 文件怎么用」，她回「哪个 py，发来看看呗」✗）：
     //    「**如果是在问和之前任务相关的话题时，要能接上**」
     //    ⇒ 最近做完的活也给她（任务 + 成没成 + 产物叫什么），她才能接上话 ✓
     const doneNote = agentBridge.recentDoneNote();
-    if (doneNote) _tailDyn.push(`\n${doneNote}`);
+    _tailSlot('doneNote', `\n${doneNote}`);
     // ⚠️⚠️ 2026-10-14 加（用户截图：他 @她「**继续完善昨天的 PPT**」，
     //    她回「**昨天的 PPT？我这边没留底诶**」✗）：
     //    `recentDoneNote()` 只看**最近 6 小时** ⇒ 昨天那条活早出窗口，
@@ -20175,7 +21289,7 @@ const _tailLateStatic = [];
     //      和 `recentDoneNote` 不重叠）—— 她"昨天的那个""上次那个"就能对上号了 ✓
     //    ⚠️ 同样放**末尾动态区**（它偶尔才变，插人设前面会打掉上下文缓存）✓
     const ledgerNote = agentBridge.taskLedgerNote();
-    if (ledgerNote) _tailDyn.push(`\n${ledgerNote}`);
+    _tailSlot('ledgerNote', `\n${ledgerNote}`);
     // ⚠️⚠️ 2026-10-14 加（用户：「**直接把 agent 设定为 saki 自己的电脑**，
     //    由她自己决定什么时候该用电脑…」）：
     //    她得**知道自己有台电脑** —— 不然别人问起、或者她自己说到做过的活时，
@@ -20207,8 +21321,10 @@ const _tailLateStatic = [];
 
     if (event && this.speakerRole(event) === 'owner') {
       const wantException = config.persona?.ownerException !== false;
-      // ⚠️ 2026-11-27：档内一字不变（只随「对主人例外」开关）⇒ 进静态区
-      _tailLateStatic.push(
+      /* ⚠️⚠️ 2026-12-03 20:12：**从 `_tailLateStatic` 挪进 `_tailLoose`** ——
+       *   它的条件是 `speakerRole === 'owner'` ⇒ **别人说话时整段消失**（3,900 多字）✗
+       *   和下面 `群里的活` 一样，实测换说话人 system 差 6,709 字、公共前缀只 76.4%。 */
+      _tailLoose.push(
         [
           '',
           '# 🚨 最后一条：被问「你和我是什么关系」时怎么说',
@@ -20243,7 +21359,7 @@ const _tailLateStatic = [];
     //      会把整个回复拖慢一拍。所以状态全在内存里，落盘在别的时机做 ✓
     try {
       const pwNote = privateWork.noteFor(event);
-      if (pwNote) _tailDyn.push(pwNote);
+      _tailSlot('pwNote', pwNote);
     } catch (e) {
       log.debug(`[私聊工作] 状态块注入失败（不影响聊天）：${e.message}`);
     }
@@ -20265,7 +21381,7 @@ const _tailLateStatic = [];
     //    ⚠️ 缺一个就一个字都不加 —— 别把"老早以前聊过"也算成"刚才那段"。
     try {
       const carry = this.carryOnBlock(event, currentText);
-      if (carry) _tailDyn.push(carry);
+      _tailSlot('carry', carry);
     } catch (e) {
       log.debug(`[承接] 提示词块注入失败（不影响聊天）：${e.message}`);
     }
@@ -20280,7 +21396,7 @@ const _tailLateStatic = [];
      *   它们每轮一字不变，挤在 `_tailDyn` 里会被后面那些动态段连累 ⇒ 全部挪到动态段之前 ✓ */
     if (_tailStatic.length) parts.push(..._tailStatic);
     if (_tailLateStatic.length) parts.push(..._tailLateStatic);
-    if (_tailDyn.length) {
+    if (_tailDyn.length || _tailSlots.size) {
       /* 变更频率从低到高（数组顺序 = 最终排在末尾的先后） */
       const LATE_KEYS = [
         '## ⏰ 你**还记着**',
@@ -20296,14 +21412,43 @@ const _tailLateStatic = [];
         for (let i = 0; i < LATE_KEYS.length; i += 1) if (x.startsWith(LATE_KEYS[i])) return i;
         return -1;
       };
-      const early = [];
+
+      /* ALREADY_PATCHED_TAIL_SLOTS：**20 个按需段按固定顺序全输出**，
+       *   没内容的给零宽空格 ⇒ 位置永远一致（代价 ~20 token，换 1.5 万 token 命中）✓
+       *
+       * ⚠️⚠️⚠️ 2026-12-03 14:30 —— **槽区整体切出 system**（第一槽就带 `LITE_DYNAMIC_MARK`）。
+       *   实测（`[缓存诊断]` 两次主请求）：
+       *     14:08:42  sys=161555/240f1b15
+       *     14:26:08  sys=157811/34da15b0   ← 少了 3,744 字，命中率掉到 78.1%
+       *   ⇒ **固定"顺序"不够，还得固定"长度"** —— 槽里的内容（在哪 / 吃饭 / 提醒 / 故事线）
+       *     长度本来就会变，一变后面的槽整体位移 ⇒ 后面全部作废 ✗
+       *   ⇒ 让槽区开头带标记 ⇒ `chat()` 那边（L10634）把它连同 `_tailLoose` / `kTail` /
+       *     `kTailLate` / `_dynLate` / ctx **一起切成一条独立 user 消息**
+       *     （包装语正好是「你这边的状态和群里的情况 · 不是新收到的消息，只是背景」）
+       *   ⇒ **system 只剩静态人设/知识库/规则 ⇒ 每轮一字不变 ⇒ 整段命中** ✓
+       *
+       *   ⚠️ 这里必须加在**第一槽**：`_tailDyn` 现在开头就是 21 个槽（裸 push 已经全进 `_tailLoose`），
+       *      而 `kTail` / `kTailLate` / `_dynLate` 都排在它们后面 ⇒ 标记往这一放，后面全跟着切走 ✓ */
+      let _slotFirst = true;
+      for (const _k of TAIL_SLOT_ORDER) {
+        const _sv = _tailSlots.get(_k) || '\u200b';
+        _tailDyn.push(_slotFirst ? `\n${LITE_DYNAMIC_MARK}\n${_sv}` : _sv);
+        _slotFirst = false;
+      }
+      /* 固定槽之后才放"有条件才出现"的裸段 —— 它们再怎么变也顶不到槽 ✓ */
+      if (_tailLoose.length) _tailDyn.push(..._tailLoose);
+      /* ⚠️ 识图段放**最后**（见上面 `_visionLate` 那段注释）——
+       *   识别结果是"先占位后补全"的，同一张图两轮描述就不一样，
+       *   它后面本来只剩每轮必变的 ctx，所以放这儿最便宜 ✓ */
+      if (_visionLate) _tailDyn.push(`\n${_visionLate}\n`);
       for (const p of _tailDyn) {
         const r = rankOf(p);
         if (r >= 0) _dynLate.push([r, p]);
-        else early.push(p);
+        else _tailEarly.push(p);
       }
       _dynLate.sort((a, b) => a[0] - b[0]);
-      if (early.length) parts.push(...early);
+      /* ⚠️ 2026-12-01：这里原来 push 到 **kTail 之前** ⇒ 每轮变的段落在 81% 处，
+       *   它们一变后面 3.3 万字全废。改成攒到 `_tailEarly`，跟 `_dynLate` 一起放最后 ✓ */
     }
     //    （只在剧情里打，日常不打；每段只打前 16 字当标签）
     try {
@@ -20369,9 +21514,36 @@ const _tailLateStatic = [];
       log.debug(`[作息] 拼提示词失败（忽略）：${e.message}`);
     }
 
+    /* ⚠️⚠️ 2026-12-03：**`kTail` 挪到 `_tailEarly` 之后** ——
+     *   它里面装着 `# 【群里刚才在聊什么】`（最近几条群消息，**每轮都变**，见 L18430），
+     *   而 `_tailEarly` 是 21 个固定槽 + `_tailLoose`（约 3 万字）⇒
+     *   kTail 一变就把那 3 万字全部作废 ✗
+     *   ⇒ 顺序改成：**21 个槽 → `_tailLoose` → kTail → kTailLate → ctx（已切出 system）** ✓ */
+    if (_tailEarly.length) parts.push(..._tailEarly);
     if (kTail) parts.push(kTail);
     if (kTailLate) parts.push(kTailLate);
     if (_dynLate.length) parts.push(..._dynLate.map((x) => x[1]));
+    /* ALREADY_PATCHED_CTX_TO_END —— 2026-12-03：**聊天记录放整条动态区的最末尾**
+     *   它每轮都在变（新消息进来），原来拼在 `_tailDyn` 中段 ⇒ 它后面所有槽位/where/时间全废
+     *   ⇒ 前缀只能吃到 89~90%。占位符治不了这个（占位符只能固定"有没有"，挡不住"内容在变"）✗
+     * ⚠️⚠️ 修过一次：上面那个 `ctx` 是**块级 const**（在一个 if 里），挪到这儿会
+     *   `ReferenceError: ctx is not defined` ⇒ 她**每条都报这个错、一个字不回**（现场 12:18）。
+     *   ⇒ 这里**重新算一次**（`recentContextFor` 是纯函数，几百微秒，不值得为省它引入作用域坑）。
+     *
+     * ⚠️⚠️⚠️ 2026-12-03 13:23 再改（`tools/__cache-pair.mjs` 实测）——
+     *   挪到 parts 末尾之后，**断点确实退到了 ctx 开头**（145,774 / 163,713 = 89.0%）✓
+     *   但 ctx 本身有 **1.8 万字**，它还是**在 system 里面** ⇒ system 每轮末尾都变
+     *   ⇒ 那 1.8 万字（约 12,700 token）每轮重算 ⇒ 命中率被钉在 89% ✗
+     *   ⇒ 现在用 `LITE_DYNAMIC_MARK` 把它**切出 system**：`chat()` 那边（L10634）本来就有
+     *     切分逻辑，切开之后 ctx 会变成**一条独立的 user 消息**（跟 history 一样），
+     *     **system 从此每轮一字不变** ⇒ 整段 14.5 万字都能命中 ✓
+     *   ⚠️ 这也正是 AGENTS 那条铁律要的做法：「每轮会变的东西放 messages 最后，别塞进 system」 */
+    try {
+      const _ctxTail = this.recentContextFor(event, currentText);
+      if (_ctxTail) parts.push(`\n${LITE_DYNAMIC_MARK}\n` + _ctxTail);
+    } catch (e) {
+      log.warn(`[上下文] 末尾补聊天记录失败（这条会少一段上下文）：${e.message}`);
+    }
 
     /* ⚠️⚠️⚠️ 2026-11-30 加（用户：「现在发表情的几率还是太低，**而且现在是云端模型**」）——
      *   实测：11-30 当天 **18 条回复、0 张表情**（`send_sticker` 工具 0 次、正文 `[表情:x]` 0 次）。
@@ -20382,14 +21554,37 @@ const _tailLateStatic = [];
      *   ⚠️ 只写"要什么"，不写"别做什么"（否定的写法实测反而更容易让她做）✓
      *   ⚠️ AGENTS 里「加引导零效果」那组实测是**本地 4B** —— 现在是云端 deepseek-flash，别套用 ✗ */
     parts.push(
-      '\n# 发之前顺手过一下：要不要带张表情\n' +
-        '情绪上来了吗 —— 笑到不行 / 无语 / 害羞 / 嫌弃 / 翻白眼 / 得意 / 心疼 / 服了？\n' +
-        /* ⚠️ 两条路都写出来：云端模型**写标记比发起 tool_call 容易得多**（2026-11-30 02:00 那轮
-         *   它思考里都说了「可以发一张」，正文却只出字、一个 tool_call 都没有）⇒ 标记那条路摆前面 ✓ */
-        '有就**在正文里写一个 `[表情:你想表达的那个情绪]`**（像 `[表情:憋笑]`、`[表情:无语]`）——' +
-        '写在哪就发在哪，不占正文；' +
-        '想用工具也行：**调一次 `send_sticker`**（`哪个` 填那个情绪），一张就够。\n' +
-        '整条都在答服务器问题、说事实 ⇒ 那就用不着。',
+      '\n# 发之前顺手过一下\n' +
+        '① **要不要带张表情**：情绪上来了吗 —— 笑到不行 / 无语 / 害羞 / 嫌弃 / 翻白眼 / 得意 / 心疼 / 服了？\n' +
+        '   有就**在正文里写一个 [表情:那个情绪]**（像 [表情:憋笑]、[表情:无语]）——' +
+        '写在哪就发在哪，不占正文；想用工具也行：调一次 send_sticker。一张就够。\n' +
+        '② **这一句是不是在第一次评价一样东西**（一个店 / 一张图 / 一个东西 / 别人做的一件事）？\n' +
+        '   是 ⇒ **就按群里随口一嘴那个量级**：一句话、几个字到十几个字、一个态度，说完就完。\n' +
+        '   ✅ 那个量级长这样：「还行」「可以啊」「这也太顶了」「有点拉」「666」这种 ——' +
+        '**这是量级的例子，不是让你照抄，也别每回都用同一个**。\n' +
+        '   🚫 别写成文章：先夸一句、**再抛个反问收尾**（「……真不错，不过这会不会是……？」），' +
+        '那是写稿不是聊天；也别用修辞把一样东西升华一下（「往门口一杵」「档次直接上去了」那种）。\n' +
+        '   ⚠️ 他**明确要你展开**（「详细说说」「展开讲讲」「说说为什么」）⇒ 那时候才多说，' +
+        '而且照他问的那几点说，别自己加戏。\n' +
+        '   ⚠️ 他**在问事实**（在哪 / 多少钱 / 怎么弄）⇒ 就正常答，别缩成一句「还行」。',
+        '③ **这一句是不是非要扯到服务器 / 模组 / 进服上？**\n' +
+        '   他聊的要是别的东西（歌词、番、吃的、别人的事、别的游戏）⇒ 就按**那个话题**接，' +
+        '别顺口拐到服务器上，也不用一副在值班的样子。他真问到服务器才答。\n' +
+        '   ⚠️ 你身上挂着客服这层身份，但不等于每句都得回到工作上 ✗',
+        '④ **他抛出来的是个梗 / 作品名 / 圈内说法 / 某个知识点吗？**\n' +
+        '   是 ⇒ **直接按那个意思把话接下去**（该接梗接梗、该吐槽吐槽、该顺着聊顺着聊），\n' +
+        '   🚫 别先解释它、也别先确认「你说的是那个 X 吧」来表示自己懂 —— 那是播报，不是聊天 ✗\n' +
+        '   ⚠️ 尤其用**梗库 / 记忆里**那些东西时：要用它的**意思**，不是把那个知识点再复述一遍。\n' +
+        '   真不懂就当普通话接，或者顺着他问细节，也别硬装懂。\n' +
+        '⑤ **这句话里的每样东西，他今天提过吗？**\n' +
+        '   只有**他提过 / 群里刚出现过的**，才能当作「你也知道」的东西直接说。\n' +
+        '   ⚠️ 你自己的设定（在哪打工、同事、家里的事）和**你自己编的情节**，他没提过 ⇒ ' +
+        '🚫 别拿来跟他对比、也别当作他已经知道（说过「不是客服室」这种，他根本没提过客服室 ✗）。\n' +
+        '⑥ **他是不是在把你拉回某个话题？**（「是说 X」「我说的是 X」「不是那个」）\n' +
+        '   是 ⇒ 顺着 **X** 说；🚫 别把他没说过的话塞给他 —— 想回「不是 Y」之前先确认 **Y 真是他说的**，\n' +
+        '   不是就别提，直接接着说 X ✓\n' +
+        '⑦ **这句是不是刚说过的？**\n' +
+        '   同一件事（同一个动作、同一个情节）说一遍就够；🚫 别为了把话拉长再讲一次 ✗',
     );
 
     // ⚠️⚠️⚠️ 2026-11-07：**当前时间必须排在整条提示词的最后一格** ——
@@ -20858,6 +22053,11 @@ const _tailLateStatic = [];
         '请判断**她那句话该引用（QQ 的"回复某条消息"）哪一条**。\n\n' +
         '· 她那句话明显在回应 / 接哪一条 → 就选那一条的编号；\n' +
         '· 同一个人的**连发一串**、她回答的是整串 → 选**那一串的第一条**（引用框挂串头最清楚）；\n' +
+        /* ALREADY_PATCHED_QUOTE_QA — 2026-12-02 加（用户：「引用哪条消息要交给 bot 自己选择」→「加」）：
+ *   现场：Anon 问「怎么切换呢」，<主人> 插一句「点下面」，她回「图上不写着嘛，点下面那排…」；
+ *   按老判据她接了「点下面」就引了它 —— 自洽，但群里看着像在跟 <主人> 自说自话 ✗
+ *   ⇒ 只补一条情况说明，**决策权还在模型**（它照样自己挑编号）✓ */
+'· **有人在问、另一个人先答了一句，她是在补充那个回答** → 优先引**那个问题**（群友本来就问的是那个问题；引别人的回答，群里看不出她在回谁）✗\n' +
         '· 看不出她在回哪条、或者只是随口接一句 → 输出 0。\n\n' +
         `只输出一个编号（1-${cands.length} 之间的数字），或者 0。不要解释，不要加别的话。`,
       user: `群里最近这几条：\n${list}\n\n她要说的是：「${String(said ?? '').replace(/\s+/g, ' ').slice(0, 100)}」\n该引用第几条？`,
@@ -21162,12 +22362,30 @@ const _tailLateStatic = [];
     let _rawText = raw;
     try {
       const _sc = scene.takeMarker(raw);
-      if (_sc.patch) {
-        scene.apply(gid, _sc.patch);
-        log.debug(`[现场] ${gid} 状态更新：${JSON.stringify(_sc.patch)}`);
-      }
+      /* ⚠️⚠️⚠️ 2026-12-05 修（用户截图：群里出现
+       *   `（状态：湿0 到顶0 衣0 攻=祥子道具=信封/他手里/已拆）` 原样发出去）——
+       *
+       *   真因：**赋值顺序**。原来是
+       *       if (_sc.patch) { scene.apply(gid, _sc.patch); … }
+       *       _rawText = _sc.text;        ← 在 apply 之后
+       *   而整个 try 外面是 `catch {}`（静默）⇒ `scene.apply` 一旦抛错，
+       *   `_rawText` 就**永远不会被赋值**，保持原始 `raw` ⇒ 标记原样发出去 ✗✗
+       *
+       *   ⇒ **先剥文本，再动状态机**：剥文本不依赖 apply 成不成功。
+       *     状态机写不进去是小事（这一轮的状态没记上），把内部标记发到群里是大事 ✓ */
       _rawText = _sc.text;
-    } catch {}
+      if (_sc.patch) {
+        try {
+          scene.apply(gid, _sc.patch);
+          log.debug(`[现场] ${gid} 状态更新：${JSON.stringify(_sc.patch)}`);
+        } catch (e2) {
+          // ⚠️ 单独 catch：状态记不上可以，但**不许因此把标记漏出去**
+          log.warn(`[现场] ${gid} 状态写入失败（标记已剥离，不会发出去）：${e2?.message ?? e2}`);
+        }
+      }
+    } catch (e1) {
+      log.warn(`[现场] 状态标记解析失败：${e1?.message ?? e1}`);
+    }
     const text = dropDashBreak(
       dropTrailingPeriods(stripChatUncommonPunct(cleanMarkdown(stripMarkers(stripDraftResidue(_rawText)).trim()))),
     );
@@ -21386,12 +22604,31 @@ const _tailLateStatic = [];
    *      某一段空掉直接丢掉；链接单独一行时自然会成为独立一条（用户要的"链接单独发"）。
    */
   splitForSend(text) {
-    const raw = String(text ?? '').trim();
+    /* ⚠️⚠️⚠️ 2026-12-11 加（用户截图：群里出现「趴床上刷手机呢…<!」/
+     *   「--sh:nebbjenpcpcfslvbjbxvgpodrjkr-->」/
+     *   「https://ai.example.top/v1/v1/artifacts/downloads/926b…」三段）——
+     *
+     *   现场：群 200000001 里两个号互刷了 8 条，全是 `--sh:随机串-->` + 中转站产物裸链接。
+     *   那是 HTML 注释 `<!-- … -->` 被分条切成几半之后的残渣，加上 API 下载地址
+     *   （`/v1/v1/artifacts/downloads/<hash>`，`v1` 还重复了一次）⇒ **都不该进聊天** ✗
+     *
+     *   ⇒ 在**切分之前**先剥一遍（`memes.js` / `prompt-lite.js` / `knowledge.js` /
+     *      `page-reader.js` 处理内部标记都是同一个正则，幂等，重复剥无害）✓
+     *   ⚠️ 只剥 HTML 注释和 artifact 下载链接 —— **别的 URL 一个字不动**
+     *      （她正常分享的链接、B 站那些要照发）✓
+     *   ⚠️ 剥完为空 ⇒ 直接返回空数组，**别发一条空气泡** ✗ */
+    const raw = String(text ?? '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/https?:\/\/[^\s]*\/artifacts\/downloads\/[^\s]*/g, '')
+      .trim();
     if (!raw) return [];
     let maxChunks = 3;
     let softLimit = 40;
     try {
       const c = chunkCfg();
+      /* ⚠️ 2026-12-03：条数上限就是 `maxSentenceChunks`（默认 **3**）——
+       *   用户定的：「比较短可以拆，**太长了的话最多拆 3 条**」。
+       *   真正治刷屏的是下面那段（她换 6 行时压到 3 + 并短段），不是把上限砍到 2 ✗ */
       maxChunks = Math.max(1, Number(c.maxChunks) || 3);
       /* 单条软上限 = 配置的单条上限 × 2（非工作模式 `max` 已被砍半 ⇒ 这里是 40 字） */
       softLimit = Math.max(24, (Number(c.max) || 40) * 2);
@@ -21421,7 +22658,27 @@ const _tailLateStatic = [];
      *     · 段数超过 `maxChunks + 1` ⇒ 把最短的相邻两段并回去（别一条回复刷七八个气泡）；
      *     · 没换行 ⇒ 才回落到下面那套"打分挑断点"的兜底 ✓
      *   ⚠️ 空行也认（`\n+` 一次吃掉），她想隔一行分就隔一行 ✓ */
-    const paras = body.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    const paras0 = body.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    /* ⚠️⚠️⚠️ 2026-12-05 加（用户截图：「**什么 GregTech Leisure、All The Mods 9、**」单独成条，
+     *   「**这个断句太奇怪了，连续列举的时候不应该断开**」）——
+     *
+     *   查证：这次其实**不是代码切的** —— 是**她自己在那句话的顿号后面换了行**，
+     *   而上面那段"她自己分段优先"就老实照办了 ✗
+     *
+     *   ⇒ 加一道兜底：**上一段以顿号「、」结尾 = 这句没说完（还在列举）⇒ 并回下一段**。
+     *      顿号后面不可能是句子的结尾，"、" 本身就是"接着数"的意思 ✓
+     *   ⚠️ 只管顿号 —— 逗号/句号结尾是她真的想换气，那是她的语气，不许动 ✗
+     *   ⚠️ 玩梗那种"一句一行、每行一两个字"不会以顿号结尾 ⇒ 不会被这条误伤 ✓
+     *   ⚠️⚠️ **合并过的就要整条发**（下面 `mergedOnce` 那个分支）——
+     *      否则并回一段后 `paras.length === 1`，又会掉进"按字数估条数"里被重新拆开，
+     *      白忙一场 ✗（2026-12-05 实测：67 字被 softLimit 40 又切回 35/32）*/
+    const paras = [];
+    for (const p of paras0) {
+      const prev = paras[paras.length - 1];
+      if (prev && /、$/.test(prev)) paras[paras.length - 1] = prev + p;
+      else paras.push(p);
+    }
+    const mergedOnce = paras.length < paras0.length;
     let out;
     if (paras.length > 1) {
       const segs = [];
@@ -21432,20 +22689,53 @@ const _tailLateStatic = [];
           segs.push(...this._splitByScore(p, Math.max(2, Math.ceil(p.length / softLimit))));
         }
       }
-      while (segs.length > maxChunks + 1) {
-        let bi = 0;
-        let best = Infinity;
-        for (let k = 0; k < segs.length - 1; k++) {
-          const s = segs[k].length + segs[k + 1].length;
-          if (s < best) {
-            best = s;
-            bi = k;
+      /* ⚠️⚠️ 2026-12-03（用户：「这种非必要的情况下不要分那么多条，容易刷屏，
+       *   除非那种需要或者故意玩梗想分条的」）——
+       *   现场：她回了 6 行（每行一句），`paras.length = 6` 就**照办发 6 个气泡** ✗
+       *   上一版还有一道 `> maxChunks + 1` 的兜底（只挡到 4 条、且段短也照发），已删 ——
+       *   它的作用被下面那个 `> maxChunks` 完全盖住，留着只会**先把玩梗压掉** ✗
+       *   ⇒ 两条规矩：
+       *     ① **玩梗例外**：段数多 + 每段都很短（≤ 12 字）⇒ 她就是在玩"一句一条"，**照办** ✓
+       *     ② 其余一律压到 `maxChunks` 条以内；**被压下来之后**再把 < 24 字的短段并回邻居。 */
+      const 玩梗 = paras.length >= 3 && paras.every((p) => p.length <= 12);
+      if (!玩梗) {
+        const 原来条数 = segs.length;
+        while (segs.length > maxChunks) {
+          let bi = 0;
+          let best = Infinity;
+          for (let k = 0; k < segs.length - 1; k++) {
+            const s = segs[k].length + segs[k + 1].length;
+            if (s < best) {
+              best = s;
+              bi = k;
+            }
+          }
+          segs.splice(bi, 2, segs[bi] + segs[bi + 1]);
+        }
+        /* ⚠️ 只有"本来超了、被压下来"时才并短段 ——
+         *    她正常分两行（各十几字）是有意的，拼成一条反而把她的语气磨平了 ✓ */
+        if (原来条数 > maxChunks) {
+          for (let guard = 0; guard < 8 && segs.length > 1; guard++) {
+            const i = segs.findIndex((s) => s.length < 24);
+            if (i < 0) break;
+            const prev = segs[i - 1];
+            const next = segs[i + 1];
+            if (prev != null && (next == null || prev.length <= next.length)) {
+              segs.splice(i - 1, 2, prev + segs[i]);
+            } else {
+              segs.splice(i, 2, segs[i] + next);
+            }
           }
         }
-        segs.splice(bi, 2, segs[bi] + segs[bi + 1]);
       }
       out = segs;
       log.debug(`[分条] 她自己分了 ${paras.length} 段 ⇒ 照办（发 ${segs.length} 条）`);
+    } else if (mergedOnce) {
+      /* ⚠️ 2026-12-05：她换的行是**顿号续接**（列举没说完）⇒ 已经并回一段，
+       *   这里就**整条发**，别再按 `softLimit` 把它重新拆开 ✗
+       *   （否则上面白并：67 字 > softLimit 40 ⇒ 又切回 35/32）*/
+      out = [paras[0]];
+      log.debug(`[分条] 她那几行是顿号续接 ⇒ 并回一条发（${paras[0].length} 字）`);
     } else {
       const want = Math.min(
         maxChunks + 1,
@@ -22389,7 +23679,15 @@ const _tailLateStatic = [];
       time: Math.floor(Date.now() / 1000),
       _scheduledTask: item,
     };
-    log.info(`[定时任务] 到点交给她：「${topic}」→ 她自己去判断（群 ${gid || '私聊'}）`);
+    /* ⚠️⚠️ 2026-12-13 改（用户：「**为什么那个看服务器起来没有的提醒不用创建探针提醒
+     *   而是定时提醒**」）——
+     *
+     *   查证：那两条**确实是探针**（`watch.js` 的 `server_up` 条件），不是 `set_reminder`。
+     *   但这条日志前缀**硬写成 `[定时任务]`** ⇒ 谁看日志都会以为它是定时任务 ✗
+     *   ⇒ 按来源打不同前缀，别让"条件触发"和"到点提醒"看起来一样 ✓ */
+    const 来源 = String(item?.kind ?? '');
+    const tag = 来源 === 'probe' ? '[探针] 条件成立' : '[定时任务] 到点';
+    log.info(`${tag}交给她：「${topic}」→ 她自己去判断（群 ${gid || '私聊'}）`);
     try {
       await this.handle(fake);
       /* ⚠️ 2026-11-25：把她这次说的话记进这条任务的历史 ——
@@ -22702,13 +24000,18 @@ const _tailLateStatic = [];
         '  上课 / 打工 / 找人 / 回家路上 / 吃饭。\n' +
         '⚠️ 只按**她这句话本身**判断，别猜日程、别补设定、别编地点。\n' +
         '\n=== 顺带：这一轮她吃了什么（没有就留空）===\n' +
-        '除了位置，再看**下面这些材料里有没有明确的"她吃了什么"**：\n' +
-        '· 对方请她吃 / 带她去吃（「带你去吃火锅」「请你吃饭」）且她答应了 → 记\n' +
-        '· 她自己说吃了什么 / 正在吃 → 记\n' +
-        '· 日常事件或剧情里明确写了吃了什么 → 记\n' +
-        '⚠️ 只是"提到吃"（吃瓜、吃惊、说别人吃）→ 不记\n' +
-        '⚠️ 输出里**加一个字段**：{"ate":"具体吃了什么，没有就空串","mealStatus":"eating|done|"}\\n' +
-        '   ate 写具体东西（火锅 / 牛肉面 / 便利店饭团），别写"吃了点东西"这种空话。',
+        '除了位置，再看材料里有没有**她自己在吃 / 她吃了**这件事。\n' +
+        '✅ 才算：她自己说吃了什么、正在吃什么；对方请她吃且她答应了；日常事件或剧情里写明她吃了。\n' +
+        '🚫🚫 **下面这些一律不算（ate 必须留空串）**：\n' +
+        '  · 只是**闻到 / 看到 / 路过 / 想到**某种吃的 ——\n' +
+        '    例：「外套上沾了股关东煮的味儿」「路过面包店好香」「看别人吃我都饿了」← **都没吃** ✗\n' +
+        '  · 只是**提到**某个食物的名字，但没说自己在吃\n' +
+        '  · 别人在吃 / 说别人吃了 / 讨论好不好吃 / 点评某道菜\n' +
+        '  · 比喻用法（吃瓜、吃惊、吃不消、吃瘪）\n' +
+        '⚠️ 判不准就当**没吃** —— 多记一次会让状态机显示错的东西，比漏记更糟。\n' +
+        '⚠️ 输出里加一个字段：{"ate":"她**自己**吃了什么，没有就空串","mealStatus":"eating|done|"}\n' +
+        '   ate 只写**材料里真实出现过的**她那份东西（原话怎么写就怎么提），\n' +
+        '   🚫 **绝不套用任何示例**（这里故意不给食物例子 —— 给一个就会被照抄，实测过）✓',
       // ⚠️ 2026-10-22：把**她现在的状态**一起给它 —— 它才能判断"这是真换了地方，
       //    还是随口提一句天气"（用户要求："每次她自己说到自己在哪里的时候都要看位置状态机"）✓
       user:
@@ -23251,7 +24554,7 @@ const _tailLateStatic = [];
         // ⚠️ 2026-10-22：`judge` = 软拒绝检测用的**同一条模型通道**
         //    （见 `quest.dodgedThePoint`）—— **只有剧情这条路传它**，
         //    日常聊天一个字都不判（用户要求：「检测只有剧情时有」）✓
-        const r = await quest.advance(cur, { ask: this.questAsk(), judge: this.questAsk() });
+        const r = await quest.advance(cur, { ask: this.questAsk(gid), judge: this.questAsk() });
         if (!r?.ok) {
           log.warn(`[剧情] 自动推进失败：${r?.reason ?? '不知道为啥'}`);
           return;
@@ -23462,17 +24765,50 @@ const _tailLateStatic = [];
    *    第一次跑的时候这里只给了 `maxTokens: 2200` ⇒ 剧情 JSON 被截断 ⇒ 解析失败 ⇒
    *    兜底把 **JSON 原文当成台词发到群里**（用户截图问过一次）。别退回去。
    */
-  questAsk() {
+  questAsk(gid = '') {
+    /* ⚠️⚠️ 2026-12-03 加（用户：「**现在剧情的输出不在思考链显示，把它改成显示**」）——
+     *   剧情走的是 `p.ask()` 这条独立通道，原来**一张 think 卡片都不建** ⇒
+     *   页面上只有聊天那些卡片，她在写剧情时写了什么、上一段什么样，全看不见 ✗
+     *   ⇒ 传了 gid 就建一张卡（`from: （剧情）`）：生成的这一段落到卡片「回复」栏，
+     *     有 reasoning 就一并记进思考块 ✓
+     *   ⚠️ **judge（软拒绝检测）那几处故意不传 gid** —— 它只是判一下，
+     *     不该把判定结果盖到卡片的「回复」栏上 ✗ */
+    let tlId = '';
+    let round = 0;
+    const card = () => {
+      if (tlId || !gid) return tlId;
+      try {
+        tlId = thinkLog.start({
+          gid: String(gid ?? ''),
+          who: String(this.selfId ?? ''),
+          from: '（剧情）',
+          msgText: '写剧情',
+          reason: '剧情：这一段由她自己写',
+        });
+      } catch {}
+      return tlId;
+    };
     return async (messages) => {
       const run = async () => {
         let out = '';
+        const id = card();
         for await (const d of streamChat(messages, undefined, {
           maxTokens: 16000,
           timeoutMs: 150000,
           thinking: { type: 'disabled' },
+          ...(id ? { report: { onReasoning: (c) => thinkLog.appendThink(id, c, round + 1) } } : {}),
         })) {
           out += d;
         }
+        /* 思考关着的时候没有 reasoning 可落 ⇒ 至少把**她写出来的这一段**记进卡片，
+         * 落到「回复」栏（`finish` 的 reply 是覆盖写，重写一次就显示最后一次）✓ */
+        try {
+          if (id) {
+            round += 1;
+            thinkLog.appendThink(id, `【第 ${round} 次生成，${out.length} 字】\n`, round);
+            thinkLog.finish(id, { reply: out });
+          }
+        } catch {}
         return out;
       };
       // ⚠️⚠️ 2026-10-22 加（用户：「**能对话，为什么不能生成剧情？**」）——
@@ -23488,7 +24824,14 @@ const _tailLateStatic = [];
       } catch (e) {
         log.warn(`[剧情] 生成失败（${e.message}）→ 1 秒后重试一次（降级已生效）`);
         await new Promise((s) => setTimeout(s, 1000));
-        return await run();
+        try {
+          return await run();
+        } catch (e2) {
+          try {
+            if (tlId) thinkLog.finish(tlId, { failed: true, note: `剧情生成失败：${e2.message}`.slice(0, 200) });
+          } catch {}
+          throw e2;
+        }
       }
     };
   }
@@ -24212,7 +25555,7 @@ const _tailLateStatic = [];
         //    群消息 ⇒ 同类的号会把它当台词接（用户截图：「哟，这话听着怎么跟刚说完似的」）✗
         //    ⇒ 直接不发，让下面 `quest.advance()` 生成的那一段当第一条 ✓
         //    ⚠️ 让位闸在上一行（`questTurnYield`），不受影响 ✓
-        const ask = this.questAsk();
+        const ask = this.questAsk(gid);
         const q = quest.current(gid);
         if (!q || q.endedAt) {
           await this.sendToGroup(gid, '这条已经结束了（要开新的就发 /剧情 加一句背景）').catch(
@@ -24972,7 +26315,7 @@ const _tailLateStatic = [];
         //      ⇒ **不发**。开剧情的第一段由下面 `quest.begin()` 正常生成（空窗几秒，
         //        但群里不会再有那句出戏的占位）。
         //    ⚠️ `questTurnYield()` 那道让位闸**在上一行**，不受影响 ✓
-        const ask = this.questAsk();
+        const ask = this.questAsk(gid);
         const r = await quest.begin({
           ask,
           // ⚠️ 2026-10-22：软拒绝检测（同 `quest.dodgedThePoint`）—— 只在剧情这条路 ✓
@@ -26273,13 +27616,35 @@ export function splitChatText(raw, opts = {}) {
         //    ⇒ 切点**从右往左找最近的标点**（，、；。！？：…），在那儿切 ✓
         //      实在没有标点才真硬切（长数字串 / 一长串英文那种）✓
         //    ⚠️ 这样切出来是「说到一半停了一下」，跟真人打字的节奏一样 ✓
+        /* ⚠️⚠️⚠️ 2026-12-05 改（用户截图：「**什么 GregTech Leisure、All The Mods 9、**」
+         *   就此单独成了一条，「**这个断句太奇怪了，连续列举的时候不应该断开**」）——
+         *
+         *   真因：`chunking.maxChars` 是 **40**，而列举那几个服务器名字（GregTech Leisure、
+         *   All The Mods 9、香草纪元…）本身就有 40 字 ⇒ 在 [22,40] 这段里**一个逗号都没有、
+         *   只有顿号** ⇒ 退回顿号切 ⇒ **列举被拦腰截断** ✗
+         *
+         *   ⇒ 三步走（顺序别换）：
+         *     ① 先在 [0.55×CHUNK, CHUNK] 找**句读**标点（，；。！？：…），顿号不算
+         *     ② 没找到 ⇒ **往后**找下一个句读标点（最多再走 0.8×CHUNK）——
+         *        列举那段往往一路都是顿号，等它列完再断 ✓
+         *     ③ 还找到 ⇒ 才放宽到顿号（超长纯列举的无奈），最差才硬切
+         *   ⚠️ 另注：`_splitByScore()`（流式那条路）本来就给顿号打 −10 分、不会主动选它 ✓ */
         let rest = s;
         while (rest.length > CHUNK) {
+          const READ = /[，；。！？：…]/;
           let cut = -1;
           for (let k = CHUNK; k >= Math.floor(CHUNK * 0.55); k--) {
-            if (/[，、；。！？：…]/.test(rest[k - 1] ?? '')) {
-              cut = k;
-              break;
+            if (READ.test(rest[k - 1] ?? '')) { cut = k; break; }
+          }
+          if (cut < 0) {
+            const ahead = Math.min(rest.length, Math.round(CHUNK * 1.8));
+            for (let k = CHUNK + 1; k <= ahead; k++) {
+              if (READ.test(rest[k - 1] ?? '')) { cut = k; break; }
+            }
+          }
+          if (cut < 0) {
+            for (let k = Math.min(CHUNK, rest.length); k >= Math.floor(CHUNK * 0.55); k--) {
+              if (rest[k - 1] === '、') { cut = k; break; }
             }
           }
           if (cut < 0) cut = CHUNK;

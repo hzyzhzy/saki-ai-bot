@@ -736,6 +736,39 @@ export function validateFile(text) {
   return { ok: true, entries: entries.length };
 }
 
+/**
+ * ⚠️ 2026-11-30 加：**清掉过期的搜索笔记**（用户：「从搜索工具返回内容放到 learn.md 的内容
+ *   应该有定时删除了吧」—— 原来**没有**，搜索结果是临时的，会一直占着 8000 字预算 ✗）。
+ *
+ * 判据：主题以 `搜索·` 开头 + 正文里 `记于 YYYY-MM-DD` 超过 `days` 天（默认 7 天）。
+ * ⚠️ 只动 `搜索·` 开头的，**真笔记一条都不碰** ✓
+ * @returns {number} 删了几条
+ */
+export function pruneSearch({ days = 7 } = {}) {
+  let n = 0;
+  try {
+    const limit = Date.now() - Math.max(1, Number(days) || 7) * 86400e3;
+    const 过期的 = [];
+    for (const e of listEntries()) {
+      const title = String(e?.title ?? '');
+      if (!title.startsWith('搜索·')) continue;
+      const m = String(e?.body ?? '').match(/记于\s*(\d{4})-(\d{2})-(\d{2})/);
+      if (!m) continue;
+      const ts = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
+      if (Number.isFinite(ts) && ts < limit) 过期的.push(title);
+    }
+    for (const title of 过期的) {
+      try {
+        if (forget(title)) n += 1;
+      } catch {}
+    }
+    if (n) log.info(`learned.md 清掉 ${n} 条过期搜索笔记（超过 ${days} 天）`);
+  } catch (e) {
+    log.debug(`清过期搜索笔记失败（忽略）：${e.message}`);
+  }
+  return n;
+}
+
 /** 删掉某个主题（群主可以用「忘记：xxx」） */
 export function forget(topic, meta = {}) {
   const t = String(topic ?? '').trim();

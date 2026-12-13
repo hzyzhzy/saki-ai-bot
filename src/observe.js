@@ -85,8 +85,39 @@ async function collect(messages, meta = {}) {
      *      可用 `config.observe.maxTokens` 覆盖。
      *   ⚠️ 本地 4B 的 ctx 现在是 49,152、这份提示词才 4,399 token ⇒ 塞得下 ✓
      *   ⚠️ 别跟着主聊天的 `maxTokens` 走 —— 聊天要短，总结要长，两者不是一回事 ✗ */
-    const sumMax = Number(config.observe?.maxTokens) > 0 ? Number(config.observe.maxTokens) : 4000;
+    /* ⚠️⚠️⚠️ 2026-11-30 修（真事故：本地 10:01~10:12 那 12 分钟**每分钟调一次**，
+     *   每次 `ct=4000` 打满、正文却是空 ⇒ 判定"模型没返回内容"⇒ 重试 ⇒ 再烧，
+     *   一早上白烧 ¥0.44）——
+     *
+     *   根因：`deepseek-flash` 这类**带 reasoning 的模型**，思考链也吃 `max_tokens`。
+     *   4000 全被思考吃光 ⇒ 正文一个字都没开始就被截断 ⇒ `out` 空 ✗
+     *   （同一个坑 `phrase()` 那边早就踩过：思考预算吃光正文额度）
+     *
+     *   ⇒ 给**正文**留够，再在它上面加**思考预算**：
+     *     正文 4000 + 思考 3000 = 7000。两边都能用配置盖：
+     *     `config.observe.maxTokens`（正文）/ `config.observe.reasoningTokens`（思考）。 */
+    const sumBody =
+      (Number(config.observe?.maxTokens) > 0 ? Number(config.observe.maxTokens) : 4000) +
+      /* ⚠️ 2026-11-30 加：**一次总结多个群时要放大正文额度**
+       *   合并调用后，一条回复要写完 N 个群的内容 ⇒ 单群的 4000 字正文不够，
+       *   会被截断成"只写了第一个群"✗ ⇒ 调用方按群数传 `extraBody`
+       *   （第 2 个群起每个 +2500 正文）。**思考预算不跟着放大** —— 思考链是共享的，
+       *   一次只想一遍就够，乘上去纯属浪费 ✓ */
+      (Number(meta.extraBody) > 0 ? Number(meta.extraBody) : 0);
+    const sumThink = Number(config.observe?.reasoningTokens) > 0 ? Number(config.observe.reasoningTokens) : 3000;
+    const sumMax = sumBody + sumThink;
     for await (const d of streamChat(messages, undefined, { report, noLite: true, maxTokens: sumMax })) out += d;
+    /* 结算完看一眼：**输出打满、正文却空** ⇒ 一定是被思考吃光了（不是"模型不想写"） */
+    try {
+      const u = report.usage ?? {};
+      const 用了 = Number(u.completion_tokens ?? u.completionTokens ?? 0) || 0;
+      if (!out.trim() && 用了 >= sumMax * 0.9) {
+        log.warn(
+          `[观察] 输出 ${用了} token 打满、正文却是空的 ⇒ **思考链把额度吃光了**` +
+            `（正文 ${sumBody} + 思考 ${sumThink}）⇒ 建议调大 config.observe.reasoningTokens`,
+        );
+      }
+    } catch {}
   } finally {
     try {
       if (tlId) {
@@ -145,7 +176,7 @@ function loadPending() {
     if (!Array.isArray(arr)) return;
     const now = Date.now();
     pending = arr
-      .filter((m) => m && Number(m.at) && now - Number(m.at) < 24 * 3600 * 1000)
+      .filter((m) => m && Number(m.at) && now - Number(m.at) < 7 * 24 * 3600 * 1000)
       .slice(-2000);
     if (pending.length) {
       log.info(`[观察] 接回上次没总结完的 ${pending.length} 条消息（重启不再清零）`);
@@ -174,6 +205,10 @@ loadPending();
 let seen = 0;
 /** 防止并发跑两次 */
 let running = false;
+/* ⚠️ 2026-11-30 加：**每个群连续失败几次**（进程内）—— 连续 3 次就跳过它，
+ *   防止"模型没返回内容 ⇒ continue ⇒ 下一轮又从头上"那种每分钟一次的白烧
+ *   （真事故：10:01~10:12 跑了 13 次、每次都打满 4000 token 但正文是空）✓ */
+const 连续失败 = new Map();
 /** 统计 */
 const stats = { runs: 0, added: 0, lastRunAt: 0, lastError: '', compressRuns: 0, lastCompressAt: 0, lastGroupAt: {} };
 
@@ -559,9 +594,42 @@ const PROMPT = `你在帮群里的一个机器人**维护**她对这群人和这
 
 ## 输出格式（严格照做）
 
-### 群友
-- 昵称：这个人的**完整最新评价**（爱好、说话风格、在意什么、怎么跟他打交道）
+⚠️⚠️ **先看材料里给了几个群**：
+- **只给了一个群** ⇒ 直接写下面那四节，**不要**加任何群标题（老行为）。
+- **给了不止一个群**（每段材料以「## 群 群号」开头）⇒ **外面再套一层群标题**：
+  每个群写一段，先写「## 群」加那个群的群号，**紧接着**才是下面那四节。
+  · **一个群都不许漏**，顺序照材料里的顺序。
+  · ⚠️ **同一个人只在他说话最多、信息最全的那个群里详细写一次**；
+    别的群那节里**只补"跟这个群相关、前面没写过的点"**，没有新东西就**留空** ——
+    绝不许把同一段描述复制到好几个群里 ✗（那是白烧 token，而且读起来像两个不同的人）。
 
+### 群友
+- 昵称：**一段话**，第一句必须是「他是哪种人」的**总评**，后面顺着展开细节。
+
+  ⚠️⚠️ **不要按维度分点、不要出现「性格：」「对法：」这种标签名** ——
+  写完就是**一段连贯的中文**（用；和，自然连接）。分成条目反而是交作业的样子 ✗
+
+  ## 第一步：先自己判断「这个人身上有什么可说的」
+
+  下面这些只是**提示方向，不是必填清单**。**哪个方向这批材料里真的有信息，就写哪个**；
+  看不出来就**一个字都不提**（硬凑出来的「关系：不明显」是噪音，比不写还糟）✗
+
+  · 他是哪种人（最优先，必须有）· 脾气秉性 · 说话方式（长短、语气、爱用什么词、复不复读）
+  · 聊天偏好（爱聊什么、什么话题一来劲）· 在意什么（会盯什么、会为什么较真）
+  · 能帮上什么（他懂什么、有这类事该不该找他）· 技术栈 / 圈子 · 活跃程度与作息
+  · 在群里的位置（跟谁熟、跟谁互怼、是不是老熟人）· 底线和雷区 · 怎么跟他相处最省事
+  · 敏感点（提到什么他态度会变）· 独特的口头习惯 / 梗 · 对 bot 的态度
+
+  ⇒ 从上面挑 **3~6 个真有话说的**，揉进一段里。**宁少勿凑。**
+
+  📏 **长度 80~150 字**（一段）。硬上限 180 字。
+  ⚠️ 长不等于好 —— 一段里塞满「他发过什么、他说过什么」就又变成流水账了。
+
+  ❌ **不合格**（一律重写）：
+  · 按时间罗列「他这轮调了个模型、他发过一张图、他说过某句话」⇒ 那是新闻，不是画像
+  · 只有事实没有判断（「关注 AI 额度、计费、模型使用」读完不知道他是什么人）
+  · 同一个意思说两遍（「爱跟队形复读」和「整段抄梗刷屏」是同一件事）
+  · 出现「性格：」「关系：」这种维度标签（那是格式，不是描述）
 ### 大事
 - 11月28日晚上：一句话说清发生了什么
   ⚠️ 每条都必须以「几月几日 + 时段」开头，照材料里 [11月28日晚上] 那种颗粒 —— 见下面那节
@@ -616,6 +684,16 @@ const PROMPT = `你在帮群里的一个机器人**维护**她对这群人和这
   🚫 **不许写「最近」「前几天」「刚刚」** —— 过两天就什么都不是了；
   🚫 也**不要精确到几点几分**（那是假精度，一会儿就过期）。
   · 同一件事跨了几天、或者好几条合成一条 ⇒ 用**最早那次**的时间 ✓
+- ⚠️⚠️ **跟「已经记下的」里的大事去重（这条最容易漏）** ——
+  写一条之前，先拿它跟已有的每一条大事**比一遍意思**：
+  · **同一件事**（哪怕说法不一样、时间颗粒不一样、这次又有人提了一遍）⇒
+    **不要再写一条**；要写就**把旧那条改掉**（补新进展 / 改时间 / 说清楚），
+    保证同一件事在这个列表里**只有一条** ✓
+  · 只是**同一类**（都是"政策""某个群友"）但**不是同一件** ⇒ 各写各的，别合并 ✗
+  · 判断标准：**这两条摆在一起，过半年看会不会觉得"这是同一件事写了两遍"？** 会 ⇒ 合并 ✓
+  · 🚫 尤其别出现「已经有详细那条，又在下面补一条『最近：xxx』」这种**重复且没时间**的条目 ✗
+- 🚫 **旧条目里要是有「最近：」「前几天」开头的那种**（以前留下的），
+  这次顺手**按材料里的时间改成「几月几日 + 时段」**；改不出来就**删掉那条**（它本来就没用）✓
 
 ## 怎么更新（这是重点）
 
@@ -631,6 +709,9 @@ const PROMPT = `你在帮群里的一个机器人**维护**她对这群人和这
 - ⚠️ **「已经记下的」那些人你早就认识** —— 绝对不能写成「新冒泡的群友」「新成员」「初次出现」。
 - **同一个昵称只输出一行**，昵称照抄旧的那个，别自己换写法、别加粗星号。
 - **没观察到变化就留空**（那一节下面什么都不写），**绝对不要为了凑数编**。
+  🚫 **留空就是真的什么都不写** —— 别写「（其余无值得新增的大事。）」「无」「暂无可补充的」
+  这类说明文字（2026-11-30 真踩过：这句话被当成一条"大事"存进了群资料库，她以后聊天会读到它 ✗）。
+  那几节的标题照写，下面直接空着就行。
 - 大事最多 3 条。**宁少勿滥。**
 - ⚠️ **只写从聊天里真能看出来**的。看不出来就不写。
 - **不写隐私**：真实姓名、学校、住址、联系方式、家庭情况一律不要。
@@ -659,18 +740,24 @@ const COMPRESS_PROMPT = `你在帮一个 QQ 群客服机器人**整理**它的�
 
 ## 两节的整理规矩**完全不同**，看清了再动
 
-### 「群友」这节 —— ✅ **可以改、可以删，但别把细节弄没**
+### 「群友」这节 —— ✅ **可以改、可以删，但每条必须是「一段有判断的描述」**
 
-- 每一条都是长期有用的**性格特征**，默认留着；但必须**判断它还准不准**。
+- 每条要满足两点：**① 第一句是「他是哪种人」的总评；② 后面是一段连贯的中文细节**。
+  🚫 **不要按维度分点、不要写「性格：」「对法：」这种标签名** ✗
+
 - 你要做的：
-  · 把**同一个人的多条**合并成一条（细节全保留）
+  · 把**同一个人的多条**合并成一段
+  · ⚠️ **删掉「只发生过一次、过几天就没意义」的事** ——「他这轮调了个模型」「他发过一张图」
+    「他说过某句玩笑话」这些**不是性格，是当天的新闻** ✗
   · 把啰嗦的说法**改写得更准**（「爱刷屏」→「习惯连发多条短消息、爱复读别人的话」）
-  · ⚠️ **明显对不上现在表现的旧评价，直接改成现在这样，或者删掉** ——
-    依据只有一条：哪个更接近他真实的样子（例：旧的说「新人」，可早就是熟人了 ⇒ 删掉「新人」）
-  · 补上**跨条目的共性**（比如三个人都爱在深夜冒泡，可以在各自那条里点出来）
-- ❌ **不许**把具体细节抽象成空话（「人挺好的」这种等于删掉）
-- ❌ **不许**为了精简把一批人整个删掉 —— 认识的人要留着
+  · 明显对不上现在表现的旧评价 ⇒ 改成现在这样，或者删掉（例：旧的说「新人」，可早就是熟人了）
+  · 同一个意思说了两遍的（「爱跟队形复读」+「整段抄梗刷屏」）⇒ 并成一句
+  · 缺「总评」的旧条目 ⇒ **补一句开头**（这是这次整理最重要的一件事：
+    现在很多条是「他做过 A、B、C」的罗列，读完不知道他是什么人）
 
+- ⚠️ **一条 80~150 字，硬上限 180**。
+- ❌ **不许**把性格细节抽象成空话（「人挺好的」这种等于删掉）
+- ❌ **不许**为了精简把一批人整个删掉 —— 认识的人要留着
 ### 「大事」这节 —— ✅ **可以按时间压缩**
 
 - **重要的事必须留着**（服务器重启/整改、谁被处理、群里的大变动、有人退群或入群、第一次发生的事）
@@ -693,7 +780,7 @@ const COMPRESS_PROMPT = `你在帮一个 QQ 群客服机器人**整理**它的�
 照原样两节，标题还是 \`### 群友\` 和 \`### 大事\`：
 
 ### 群友
-- 昵称：描述
+- 昵称：一句话总评，后面顺着写细节，组成一段（80~150 字，不分维度）
 
 ### 大事
 - 时间：发生了什么
@@ -710,6 +797,50 @@ const COMPRESS_PROMPT = `你在帮一个 QQ 群客服机器人**整理**它的�
  * @param {{force?:boolean}} opts
  * @returns {Promise<{ok:boolean, reason?:string, added?:number}>}
  */
+/**
+ * 把「一次总结多个群」的回复，按 `## 群 <群号>` 拆回每个群。
+ *
+ * ⚠️ 2026-11-30 加（用户：「同一个人减少重复总结次数应该能减少输出吧」——
+ *   对：三个群各调一次模型，同一个人在三个群里各被写一遍，那段描述就是三份输出）。
+ *   ⇒ 合并成一次调用：模型一次看到全部群 ⇒ **同一个人只详细写一次** ✓
+ *   ⇒ 但**落盘还是分群**（`knowledge/groups/<gid>.md`），所以要把回复再拆回去。
+ *
+ * 拆法：按行扫，认 `## 群 123456` / `## 群 123456（说明）` 这种标记当分隔。
+ *   · 认出来的节 ⇒ 按 gid 归位
+ *   · 一个都没认出来（模型没照格式）⇒ 返回 `null`，**调用方退回逐群单跑**（安全兜底）
+ *
+ * @param {string} raw 模型整段回复
+ * @param {string[]} gids 这批要的群号（顺序无关，按回复里出现的对号入座）
+ * @returns {string[]|null} 与 `gids` 等长的数组（缺的给空串）；拆不出来给 `null`
+ */
+function splitByGroup(raw, gids) {
+  const text = String(raw ?? '');
+  if (!text.trim()) return null;
+  const want = new Set(gids.map((g) => String(g ?? '').trim()));
+  const out = new Map();
+  let cur = null;
+  let buf = [];
+  const flush = () => {
+    if (cur === null) return;
+    out.set(cur, (out.get(cur) ?? '') + buf.join('\n'));
+    buf = [];
+  };
+  for (const line of text.split('\n')) {
+    // `## 群 200000009` / `## 群 200000009（xxx）`；也容忍 `## 群：200000009`
+    const m = /^#{1,3}\s*群\s*[:：]?\s*(\d{5,12})\b/.exec(line.trim());
+    if (m) {
+      flush();
+      const gid = m[1];
+      cur = want.has(gid) ? gid : null; // 认不出的群（模型编的）直接丢
+      continue;
+    }
+    if (cur !== null) buf.push(line);
+  }
+  flush();
+  if (!out.size) return null; // 一条群标题都没有 ⇒ 让调用方退回单跑
+  return gids.map((g) => String(out.get(String(g ?? '').trim()) ?? '').trim());
+}
+
 export async function summarize(opts = {}) {
   if (config.observe?.enable === false) return { ok: false, reason: '观察功能已关闭' };
   if (running) return { ok: false, reason: '上一次还在跑' };
@@ -769,6 +900,14 @@ export async function summarize(opts = {}) {
   const nowMs = Date.now();
   const skipGap = [];
   const jobs = [...byGroup.entries()].filter(([gid, list]) => {
+    /* ⚠️ 2026-11-30 加：**只跑指定群**（`{ gid: '200000009', force: true }`）——
+     *   真事故复盘时想验一次"改完的思考预算到底生效没"，可 `force` 会一次跑**所有群**
+     *   （待总结 129 个群）⇒ 测试成本爆炸 ✗ 加个 gid 过滤，单群验一次只要几分钱 ✓ */
+    if (opts.gid) {
+      /* ⚠️ 2026-11-30：支持传数组，用来只挑两个群验一次「合并调用」 */
+      const want = (Array.isArray(opts.gid) ? opts.gid : [opts.gid]).map(String);
+      return want.includes(gid);
+    }
     if (opts.force) return true;
     const last = Number(stats.lastGroupAt?.[gid]) || 0;
     if (last && nowMs - last < minGapMs) {
@@ -795,104 +934,190 @@ export async function summarize(opts = {}) {
   /** 这一轮归纳出来的口癖（交给调用方写 `phrases.md` 这个动态库） */
   const harvestPhrases = [];
   try {
-    for (const [gid, list] of jobs) {
-      /* ⚠️⚠️ 2026-11-28：**这一轮把这个群攒着的消息一起总结**（不是只取最后 20 条）——
-       *   用户：「如果没满的话条数累计到下次窗口再算，下次满了就直接把两个窗口的消息都总结好」。
-       *   原来 `list.slice(-threshold)` 只取**最后** threshold 条 ⇒ 更早的那些
-       *   **永远排不到队**（下一次还是取最后 20 条）⇒ pending 只增不减、老消息等于白攒 ✗
-       *   ⇒ 改成**从最老的开始**取，一次最多 `BATCH_MAX` 条（下面 `lines` 有 12000 字上限，
-       *     条数太多会被截掉却仍标记成"已处理"⇒ 必须用条数兜一道）✓
-       *   ⚠️ 超过 BATCH_MAX 的部分**留在 pending**，下个窗口接着来（顺序不会被跳过）✓ */
-      const batch = list.slice(0, BATCH_MAX);
-      // 触发依据写进日志：以后"怎么又跑了一次"能直接从这几行看出来
+    /* ⚠️⚠️⚠️ 2026-11-30 改：**一次调用总结多个群**（原来是每个群一次）——
+     *   用户：「同一个人减少重复总结次数应该能减少输出吧」——对。
+     *   三个群各调一次，同一个人在三个群里各被写一遍 ⇒ 那段描述就是三份输出（按 ¥8.2/M 计费）。
+     *   ⇒ 改成一批一次调用：模型一次看到全部群 ⇒ 同一个人只详细写一次；
+     *     回复按 `## 群 <群号>` 拆回各群，**落盘还是分群**（`knowledge/groups/<gid>.md`）✓
+     *   ⚠️ 拆不出来（模型没照格式）⇒ 那一批**退回逐群单跑**，绝不丢这批消息 ✓
+     *   群数上限 `config.observe.batchGroups`（默认 3）—— 太多会让一次输出打满。 */
+    const BATCH_GROUPS = Math.max(1, Math.min(4, Number(config.observe?.batchGroups ?? 3)));
+    const jobArr = [...jobs];
+    for (let gi = 0; gi < jobArr.length; gi += BATCH_GROUPS) {
+      const chunk = jobArr.slice(gi, gi + BATCH_GROUPS);
+
+      /* ① 每群先把材料准备好 */
+      const preps = chunk.map(([gid, list]) => {
+        const batch = list.slice(0, BATCH_MAX);
+        const file = targetFileFor(gid, list.some((m) => m.fromPrivate));
+        const lines = batch
+          .map((m) => `[${stampOf(m.at)}] ${m.name}：${m.text}`)
+          .join('\n')
+          .slice(0, 12000);
+        return { gid, list, batch, file, lines, existing: currentObserved(file) };
+      });
+
+      /* ② 拼一条 user；多群时每段加 `## 群 <gid>` 外层（PROMPT 里要求照这个分节） */
+      const multi = preps.length > 1;
+      const 口癖 = (() => {
+        try {
+          const l = phrasesOf.listPhrases().map((x) => x.word);
+          return l.length ? `# 已有口癖（这些已经记着了，别再写）\n${l.slice(0, 80).join('、')}\n` : '';
+        } catch {
+          return '';
+        }
+      })();
+      const secOf = (p) =>
+        [
+          multi ? `## 群 ${p.gid || '(无群号)'}` : '',
+          p.existing
+            ? `# 已经记下的（这些人你早就认识，不是新面孔）\n${p.existing.slice(0, 8000)}\n`
+            : '# 已经记下的\n（还没有，这是第一次）\n',
+          knownFaces(p.gid, p.batch),
+          siblingPeople(p.gid, p.batch),
+          `# 这批群聊记录（${p.batch.length} 条${p.gid ? `，群 ${p.gid}` : ''}）\n` +
+            `（每行前面的 [11月28日晚上] 是**那条消息的发送时间** —— 写「大事」时照它标时间）\n${p.lines}`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+      const user = [口癖, ...preps.map(secOf)].filter(Boolean).join('\n\n');
+
       log.info(
-        `[观察] 群 ${gid || '(无群号)'} 开始总结：这批 ${batch.length}/${list.length} 条，最老一条 ` +
-          `${Math.round((nowMs - (list[0]?.at ?? nowMs)) / 60000)} 分钟前，` +
-          `上次总结 ${stats.lastGroupAt?.[gid] ? Math.round((nowMs - stats.lastGroupAt[gid]) / 60000) + ' 分钟前' : '没有记录'}` +
-          (list.length > batch.length ? '（剩下的下个窗口接着来）' : ''),
+        multi
+          ? `[观察] 一次总结 ${preps.length} 个群：${preps.map((p) => p.gid || '(无群号)').join(' / ')}`
+          : `[观察] 群 ${preps[0].gid || '(无群号)'} 开始总结：这批 ${preps[0].batch.length}/${preps[0].list.length} 条`,
       );
-      for (const m of batch) done.add(m);
-      const file = targetFileFor(gid, list.some((m) => m.fromPrivate));
-      const lines = batch
-        /* ⚠️ 2026-11-28：每条前面贴 `[11月28日晚上]` —— 不然模型只能写「最近：xxx」✗ */
-        .map((m) => `[${stampOf(m.at)}] ${m.name}：${m.text}`)
-        .join('\n')
-        .slice(0, 12000);
 
-      const existing = currentObserved(file);
-      const user = [
-        // ⚠️ 旧记忆**整段**给她（原来是 slice(0,2000)，而自动区能到四五千字）——
-        //    截断之后每次只看得到最近写的那几个人，于是反复写同一批、老群友永远"没见过"。
-        existing ? `# 已经记下的（这些人你早就认识，不是新面孔）\n${existing.slice(0, 8000)}\n` : '# 已经记下的\n（还没有，这是第一次）\n',
-        knownFaces(gid, batch),
-        siblingPeople(gid, batch),
-        // ⚠️ 已有口癖（别重复写同一批词；口癖库是动态的，见 `phrases.js`）
-        (() => {
-          try {
-            const list = phrasesOf.listPhrases().map((x) => x.word);
-            return list.length ? `# 已有口癖（这些已经记着了，别再写）\n${list.slice(0, 80).join('、')}\n` : '';
-          } catch {
-            return '';
-          }
-        })(),
-        `# 这批群聊记录（${batch.length} 条${gid ? `，群 ${gid}` : ''}）\n` +
-          `（每行前面的 [11月28日晚上] 是**那条消息的发送时间** —— 写「大事」时照它标时间）\n${lines}`,
-      ].filter(Boolean).join('\n');
-
-      const res = await collect(
-  [{ role: 'system', content: PROMPT }, { role: 'user', content: user }],
-  {
-    gid,
-    label: '观察总结',
-    msgText: `总结这群最近 ${batch.length} 条群聊记录` + (gid ? `（群 ${gid}）` : ''),
-    reason: '定时任务：群观察总结（攒够条数或满 6 小时触发）',
-  },
-);
-
-      const raw = String(res ?? '').trim();
-      if (!raw) {
-        log.info(`[观察] 群 ${gid || '(无群号)'} 模型没返回内容，这批留着下次再试`);
-        for (const m of batch) done.delete(m); // 没成功就不算处理过
-        continue;
+      /* ③ 一次调用 */
+      let rawAll = '';
+      try {
+        const res = await collect([{ role: 'system', content: PROMPT }, { role: 'user', content: user }], {
+          gid: multi ? preps.map((p) => p.gid).join(',') : preps[0].gid,
+          label: '观察总结',
+          msgText: multi
+            ? `一次总结 ${preps.length} 个群（${preps.map((p) => p.gid).join(' / ')}）`
+            : `总结这群最近 ${preps[0].batch.length} 条群聊记录` + (preps[0].gid ? `（群 ${preps[0].gid}）` : ''),
+          reason: '定时任务：群观察总结（攒够条数触发）',
+          extraBody: 2500 * (preps.length - 1),
+        });
+        rawAll = String(res ?? '').trim();
+      } catch (e) {
+        log.warn(`[观察] 这一批调用失败：${e.message}`);
+        rawAll = '';
       }
 
-      const parsed = parseSections(raw);
-      if (parsed.notes.length) harvest.push({ gid, items: parsed.notes });
-      if (parsed.phrases.length) harvestPhrases.push(...parsed.phrases);
-      const added = parsed.people.length + (parsed.events.length ? 1 : 0);
-      if (!added) {
-        log.info(`[观察] 群 ${gid || '(无群号)'} 这次没观察到新东西`);
+      /* ④ 拆回各群；拆不出来就退回逐群单跑 */
+      let raws;
+      if (!multi) {
+        raws = [rawAll];
+      } else {
+        raws = splitByGroup(rawAll, preps.map((p) => p.gid));
+        if (!raws) {
+          /* ⚠️ 2026-12-07 改（现场：用户问「几个群总结为什么全部拆节失败」）——
+           *   同一秒的两行是「这一批调用失败：LLM 请求超时」+「回复里没有 ## 群 标记」，
+           *   人一看会以为"模型拆不开"，实际是**模型一个字都没返回**（超时/限流）✗
+           *   ⇒ 分开报：空回复说超时，有内容但没标记才说分节问题 ✓ */
+          if (!String(rawAll ?? '').trim()) {
+            log.warn('[观察] 这一批**模型一个字都没返回**（多半是超时 / 被限流）⇒ 退回逐群单跑');
+          } else {
+            log.warn('[观察] 模型返回了内容但没有「## 群 群号」分节标记 ⇒ 退回逐群单跑');
+          }
+          raws = [];
+          for (const p of preps) {
+            try {
+              const r = await collect(
+                [{ role: 'system', content: PROMPT }, { role: 'user', content: [口癖, secOf(p)].filter(Boolean).join('\n\n') }],
+                {
+                  gid: p.gid,
+                  label: '观察总结',
+                  msgText: `总结这群最近 ${p.batch.length} 条群聊记录` + (p.gid ? `（群 ${p.gid}）` : ''),
+                  reason: '定时任务：群观察总结（拆节失败后的单跑兜底）',
+                },
+              );
+              raws.push(String(r ?? '').trim());
+            } catch {
+              raws.push('');
+            }
+          }
+        }
+      }
+
+      /* ⑤ 每群照原来的流程落盘 */
+      for (let pi = 0; pi < preps.length; pi++) {
+        const { gid, batch, file, existing } = preps[pi];
+        const raw = raws[pi] ?? '';
+        for (const m of batch) done.add(m);
+        if (!raw) {
+          /* ⚠️⚠️ 2026-11-30 加**连续失败上限** —— 真事故：本地 10:01~10:12 每分钟重试一次、
+           *   连烧 13 次（每次 ¥0.03），因为"没返回内容"只是 `continue`，下一轮窗口又从头来。
+           *   ⇒ 同一个群连续失败 3 次就**跳过它**（本进程内），别再无脑重试；
+           *     过一阵（重启或下一个大窗口）会自动重来 ✓ */
+          const 次 = (连续失败.get(gid) ?? 0) + 1;
+          连续失败.set(gid, 次);
+          if (次 >= 3) {
+            log.warn(
+              `[观察] 群 ${gid || '(无群号)'} 已经连续 ${次} 次「模型没返回内容」⇒ **这一轮跳过它**` +
+                `（别再无脑重试，每分钟一次等于白烧钱）`,
+            );
+          } else {
+            log.info(`[观察] 群 ${gid || '(无群号)'} 模型没返回内容（第 ${次}/3 次），这批留着下次再试`);
+          }
+          for (const m of batch) done.delete(m);
+          continue;
+        }
+        连续失败.delete(gid);
+
+        const parsed = parseSections(raw);
+        if (parsed.notes.length) harvest.push({ gid, items: parsed.notes });
+        if (parsed.phrases.length) harvestPhrases.push(...parsed.phrases);
+        const added = parsed.people.length + (parsed.events.length ? 1 : 0);
+        if (!added) {
+          log.info(`[观察] 群 ${gid || '(无群号)'} 这次没观察到新东西`);
+          stats.runs++;
+          stats.lastRunAt = Date.now();
+          touchGroup(gid);
+          continue;
+        }
+
+        const merged = merge(existing, parsed);
+        const ok = patchFile(merged, file);
+        /* ⚠️⚠️ 2026-10-05 加（用户要求：「在机器人记群里内容的时候，加一个能撤回记住的机制，
+         *    只要 @机器人 然后以自然语言说出『忘记刚才那个』之类的话，就撤回记住的那条」）：
+         *    **写成功之后**把"改之前是什么样"存一份快照 —— 撤回就是把它写回去。
+         *    ⚠️ 必须在 `patchFile` **之后**（写失败就不该能撤）。 */
+        if (ok) pushUndo({ file, gid, before: existing, after: merged });
+        if (!ok) {
+          log.warn(`[观察] 群 ${gid || '(无群号)'} 写文件失败，这批留着下次再试`);
+          for (const m of batch) done.delete(m);
+          continue;
+        }
+        totalAdded += added;
         stats.runs++;
+        stats.added += added;
         stats.lastRunAt = Date.now();
         touchGroup(gid);
-        continue;
+        log.info(
+          `[观察] 群 ${gid || '(无群号)'} 总结完成：新增 ${parsed.people.length} 条群友观察、${parsed.events.length} 条大事 → ${file.replace(ROOT, '.')}`,
+        );
       }
-
-      const merged = merge(existing, parsed);
-      const ok = patchFile(merged, file);
-      // ⚠️⚠️ 2026-10-05 加（用户要求：「在机器人记群里内容的时候，加一个能撤回记住的机制，
-      //    只要 @机器人 然后以自然语言说出『忘记刚才那个』之类的话，就撤回记住的那条」）：
-      //    **写成功之后**把"改之前是什么样"存一份快照 —— 撤回就是把它写回去，
-      //    见下面的 `undoLast()`。⚠️ 必须在 `patchFile` **之后**（写失败就不该能撤）。
-      if (ok) pushUndo({ file, gid, before: existing, after: merged });
-      if (!ok) {
-        log.warn(`[观察] 群 ${gid || '(无群号)'} 写文件失败，这批留着下次再试`);
-        for (const m of batch) done.delete(m);
-        continue;
-      }
-      totalAdded += added;
-      stats.runs++;
-      stats.added += added;
-      stats.lastRunAt = Date.now();
-      touchGroup(gid);
-      log.info(
-        `[观察] 群 ${gid || '(无群号)'} 总结完成：新增 ${parsed.people.length} 条群友观察、${parsed.events.length} 条大事 → ${file.replace(ROOT, '.')}`,
-      );
     }
 
     // 只清掉**这次真的处理过**的那些（别的群没攒够的要留着）
       if (done.size) pending = pending.filter((m) => !done.has(m));
   savePending(true);
+    /* ⚠️⚠️⚠️ 2026-12-04 14:16（用户：「**一个人不准留两套，必须用模型合并**」）——
+     *   总结是**按群/按批**写的 ⇒ 同一个人在 A 群话少、B 群活跃，就会各自总结出**相反**的画像：
+     *     `200000007.md` → 「Dr.Luminiflux：存在感不高、随大流搭腔型」
+     *     `200000009.md`  → 「Luminiflux：链接分享机兼整活担当、嘴上不客气」
+     *   ⇒ 每轮总结之后**自动合并一次**：同一个人在多群描述不同 ⇒ 调模型合成一份、写回他在的每个群 ✓
+     *   ⚠️ 只在"确实有差异"时才调模型（描述相同一个字都不动），不白花钱 ✓
+     *   ⚠️ 失败不影响总结本身（用 catch 包住）✓ */
+    try {
+      const { mergePeopleProfiles } = await import('./people-merge.js');
+      await mergePeopleProfiles({ apply: true });
+    } catch (e) {
+      log.debug(`[观察] 群友画像合并跳过：${e.message}`);
+    }
     reloadKnowledge(); // 立刻生效，不用重启
     return { ok: true, added: totalAdded, groups: jobs.length, notes: harvest, phrases: harvestPhrases };
   } catch (e) {
@@ -1011,7 +1236,9 @@ const NAME_NOISE = /^(新增|性格|补充|备注|特点|观察|其他)\s*$/;
 function nameOf(s) {
   const t = String(s ?? '').replace(/\*\*/g, '').replace(/^[-*·]\s*/, '').trim();
   const m = /^(.{1,24}?)[：:]/.exec(t);
-  const n = (m ? m[1] : t.slice(0, 16)).replace(/\s+/g, '').trim();
+  /* ⚠️ 2026-12-09：还要剥掉 `｜` / `|` —— 模型会把「名字｜描述」那根竖线混进名字，
+   *   于是 ChiangKai-shek｜ 和 ChiangKai-shek｜自 成了两个人，各存一条（实测重复 4 条）✓ */
+  const n = (m ? m[1] : t.slice(0, 16)).replace(/\s+/g, '').replace(/[｜|]/g, '').trim();
   return NAME_NOISE.test(n) ? '' : n;
 }
 
@@ -1037,6 +1264,8 @@ function merge(existing, parsed) {
   const old = existing.split(/\r?\n/).filter((l) => l.trim());
   const oldEvents = [];
   const peopleLines = [];
+  /** QQ 号 → 旧昵称（只用来认人，不写进文件） */
+  const oldUidToName = new Map();
   let mode = '';
   for (const l of old) {
     const t = l.trim();
@@ -1044,7 +1273,14 @@ function merge(existing, parsed) {
     if (/^#+\s*大事/.test(t)) { mode = 'e'; continue; }
     if (/^>\s*最后更新/.test(t)) continue;
     if (!t || t.startsWith('>')) continue;
-    if (mode === 'p') peopleLines.push(t.replace(/<!--\s*u:\d+\s*-->/g, '').trim());
+    if (mode === 'p') {
+      /* ⚠️ 2026-12-01：顺手记下「这行是哪个 QQ」—— 合并时认人要用的 */
+      const uidM = /<!--\s*u:(\d+)\s*-->/.exec(t);
+      const cleanLine = t.replace(/<!--\s*u:\d+\s*-->/g, '').trim();
+      peopleLines.push(cleanLine);
+      const nm0 = nameOf(cleanLine);
+      if (uidM && nm0) oldUidToName.set(uidM[1], nm0);
+    }
     else if (mode === 'e') oldEvents.push(t.replace(/^[-*·]\s*/, '').trim());
   }
 
@@ -1052,7 +1288,25 @@ function merge(existing, parsed) {
   // 旧条目只在"这批没提到这个人"时原样留着，不会被无谓改写。
   const people = parsePeople(peopleLines);
   for (const [name, facts] of parsePeople(parsed.people)) {
-    if (facts.length) people.set(name, facts);
+    if (!facts.length) continue;
+    /* ⚠️⚠️ 2026-12-01 加（用户：「总结群友都是以群昵称开头，同一个 QQ 号的信息会不会合不到一起去」）——
+     *   会。上面是 Map<昵称, facts> ⇒ **改个群名片就多一条**；而旧行的 `<!--u:QQ-->` 现在才用得上。
+     *   ⇒ 先用 QQ 号认人：新昵称能反查到旧条目里同一个号、且名字变了 ⇒ 旧名那条并过来、旧名删掉 ✓
+     *   ⚠️ 反查不到（新群友 / people.json 没记）⇒ 还是按昵称走，不会误合 ✗ */
+    const uidNew =
+      peopleOf.uidOfName(name) || peopleOf.uidOfName(String(name).replace(/[（(].*?[）)]/g, '').trim());
+    if (uidNew && oldUidToName.has(uidNew)) {
+      const oldName = oldUidToName.get(uidNew);
+      if (oldName && oldName !== name) {
+        const oldFacts = people.get(oldName) ?? [];
+        for (const f of oldFacts) {
+          if (f && !facts.some((x) => x.includes(f) || f.includes(x))) facts.push(f);
+        }
+        people.delete(oldName);
+        log.debug(`[观察] 群友认号：${oldName} → ${name}（同一个 QQ ${uidNew}，合并成一条）`);
+      }
+    }
+    people.set(name, facts);
   }
   // ⚠️ 2026-11-27：每条群友后面带一个 **QQ 号的 HTML 注释**（`<!--u:123456-->`）。
   //    为什么：昵称会改、模型还会把同一个人写成十几种（实测 Anon 13 种），按昵称合并不认。
@@ -1062,8 +1316,30 @@ function merge(existing, parsed) {
     return `${name}：${facts.join('；')}${uid ? ` <!--u:${uid}-->` : ''}`;
   });
 
-  const seenEv = new Set(oldEvents.map((e) => e.replace(/\*\*/g, '').slice(0, 12)));
-  const freshEvents = parsed.events.filter((e) => !seenEv.has(e.replace(/\*\*/g, '').slice(0, 12)));
+  /* ⚠️ 2026-12-09 修（用户：「以后不要写重复内容」）——
+   *   原来只比**前 12 个字符**，措辞一变就漏：
+   *     「11月29日上午：刘(...) 主动退群」 vs 「11月29日上午：群友刘(...) 主动退群」
+   *   前 12 字是「11月29日上午：刘(28」和「11月29日上午：群友」⇒ 对不上 ⇒ 同一件事写两遍，
+   *   实测一个群里同一件事积了 3 条。
+   *   改成 bigram Jaccard 相似度 >= 0.6：措辞微调、加字、换标点都还认得出来 ✓ */
+  const _normEv = (x) => String(x).replace(/[\s*，。！？、；：""''（）「」…\-]/g, '');
+  const _bg = (x) => {
+    const t = _normEv(x);
+    const set = new Set();
+    for (let k = 0; k < t.length - 1; k++) set.add(t.slice(k, k + 2));
+    return set;
+  };
+  const _jac = (a, b) => {
+    if (!a.size || !b.size) return 0;
+    let inter = 0;
+    for (const x of a) if (b.has(x)) inter++;
+    return inter / (a.size + b.size - inter);
+  };
+  const _oldEvBg = oldEvents.map(_bg);
+  const freshEvents = parsed.events.filter((e) => {
+    const eb = _bg(e);
+    return !_oldEvBg.some((ob) => _jac(ob, eb) >= 0.6);
+  });
 
   const PEOPLE_KEEP = Number(config.observe?.keepPeople) > 0 ? Number(config.observe.keepPeople) : 60;
   const EVENTS_KEEP = Number(config.observe?.keepEvents) > 0 ? Number(config.observe.keepEvents) : 20;

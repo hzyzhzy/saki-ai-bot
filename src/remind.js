@@ -504,7 +504,12 @@ export function latest({ by = '', groupId = '' } = {}) {
   const g = String(groupId ?? '');
   const live = st.items.filter((x) => !x.sentAt);
   for (let i = live.length - 1; i >= 0; i--) {
-    if (String(live[i].by) === u && String(live[i].groupId) === g) return live[i];
+    /* ⚠️⚠️ 2026-12-12 改（用户：「**本来应该撤回的提醒撤回失败了**」）——
+     *   原来写的是 `String(live[i].by) === u` —— **不传 by 时 `u` 是空串，永远匹配不到** ✗
+     *   ⇒ 现在 `u` 为空 = **不按人过滤，只看这个群**
+     *     （主人 / 管理员撤"全群最近一条"就靠这个，见 `bot.js` 的「取消提醒」handler）✓
+     *   ⚠️ 传了 `by` 就照旧只找那个人自己的（普通群友不许撤别人的）✓ */
+    if (String(live[i].groupId) === g && (!u || String(live[i].by) === u)) return live[i];
   }
   return null;
 }

@@ -1040,10 +1040,14 @@ const routes = {
   'GET /api/machines': async (_req, res, url) => {
     try {
       const sm = await import('./state-machines.js');
+      /* ⚠️ 2026-11-30 改：**跟着「正在控制哪个 QQ」走** —— 前端会自动带 x-saki-account 头，
+       *   别的号会被中间件**转发到那个号的端口**，而每个进程的 stateDir() 就是它自己那个号
+       *   （主号 state/、副号 state/accounts/<QQ>/）⇒ 这里用 stateDir() 就够了 ✓
+       *   `?acc=` 保留成手动兜底（调试用），页面不再用它。 */
       const acc = String(url?.searchParams?.get('acc') ?? '').replace(/\D/g, '');
       const 主目录 = join(ROOT, 'state');
       const 号目录 = acc ? join(主目录, 'accounts', acc) : '';
-      const dir = 号目录 && existsSync(号目录) ? 号目录 : 主目录;
+      const dir = 号目录 && existsSync(号目录) ? 号目录 : stateDir();
       const d = sm.snapshot(dir);
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.end(JSON.stringify(d));
@@ -1064,7 +1068,10 @@ const routes = {
 
   'GET /api/local-model': async (_req, res) => {
     try {
-      const lm = await import('../tools/local-model.mjs');
+      /* ⚠️ 2026-12-09：本地 4B（llama-server）**已下线**，本地只剩 Qwen4-35B-A3B（Strata）。
+       *   老那套 `tools/local-model.mjs` 文件还在（先不删，等确认不用了再清），
+       *   但这里不再分派 —— 免得两个引擎抢 8G 显存 ✓ */
+      const lm = await import('../tools/local-model-strata.mjs');
       const st = await lm.status();
       let gpu = null;
       try {
@@ -1111,21 +1118,36 @@ const routes = {
     }
   },
 
-  /** 起 / 停 / 重启本地模型（卡片上那三个按钮） */
+  /** 起 / 停 / 重启本地模型（卡片上那三个按钮）+ 切档位（2026-12-09 加） */
   'POST /api/local-model': async (req, res) => {
     let body = {};
     try {
       body = JSON.parse((await readBody(req)).toString('utf8')) || {};
     } catch {}
     const action = String(body.action ?? '').trim();
-    if (!['start', 'stop', 'restart'].includes(action)) {
-      send(res, 400, { ok: false, error: 'action 只能是 start / stop / restart' });
+    /* ⚠️ 2026-12-09：加了 `set-profile`（Strata 的 fast / long 两档）。
+     *   切档位**只是改选择**，真正生效要重启 —— 返回里带 needsRestart 让界面提示 ✓ */
+    if (!['start', 'stop', 'restart', 'set-profile', 'set-profile-restart'].includes(action)) {
+      send(res, 400, { ok: false, error: 'action 只能是 start / stop / restart / set-profile / set-profile-restart' });
       return;
     }
     try {
-      const lm = await import('../tools/local-model.mjs');
-      const r = action === 'start' ? await lm.start() : action === 'stop' ? await lm.stop() : await lm.restart();
-      send(res, 200, { ok: true, action, result: r });
+      /* 2026-12-09：4B 已下线，本地只留 Qwen4-35B（Strata） */
+      const lm = await import('../tools/local-model-strata.mjs');
+      let r;
+      if (action === 'start') r = await lm.start(body.profile);
+      else if (action === 'stop') r = await lm.stop();
+      else if (action === 'restart') r = await lm.restart(body.profile);
+      else {
+        if (typeof lm.setProfile !== 'function') {
+          throw new Error('当前引擎没有档位概念，换不了档');
+        }
+        r = lm.setProfile(body.profile);
+        if (action === 'set-profile-restart') {
+          r = { ...r, ...(await lm.restart(body.profile)) };
+        }
+      }
+      send(res, 200, { ok: true, action, engine: 'strata', result: r });
     } catch (e) {
       send(res, 500, { ok: false, error: String(e?.message ?? e) });
     }
@@ -5658,8 +5680,10 @@ async function readCtxLimits() {
   let cfgCtx = 0;
   if (!localCtx) {
     try {
-      const lmod = await import('../tools/local-model.mjs');
-      cfgCtx = Number(lmod.CONFIG?.ctx) || 0;
+      /* 2026-12-09：4B 已下线 —— 本地上限读 Strata 档位 JSON 的 `--max-context`
+       *   （fast=65536 / long=131072），模型没跑时按配置显示真上限 ✓ */
+      const smod = await import('../tools/local-model-strata.mjs');
+      cfgCtx = Number(smod.profileInfo()?.ctx) || 0;
     } catch {
       /* 拿不到就还是 0，下面再退 */
     }
