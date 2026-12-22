@@ -910,6 +910,43 @@ export function noteFailed(groupId = '', text = '', now = Date.now()) {
  *    下次再抽到外卖事件时，这段往事就跟着进提示词 ——
  *    于是模型会写成"改了地址又被偷"，而不是把同一件事重演一遍。
  */
+/** 完整当前时间（日期 + 星期 + 时分），用于"事件是否和时间对得上" */
+function nowFullText(now = Date.now()) {
+  const d = new Date(now);
+  const wd = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} 星期${wd} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/**
+ * 生成完后拿**完整当前时间**核一遍：事件里说的时段、下课放学、午休、吃饭、打工等
+ * 和现在对不上 ⇒ 打回重写。用模型判（不做关键词快判），只回「符合」或「不符合：原因」。
+ */
+async function checkEventAgainstTime(text, now = Date.now()) {
+  const sys = [
+    '你是时间核对员：判断一条「今天的小事」跟当前完整时间是否一致。',
+    '只看**时间上的矛盾**：提到的时段（早上/上午/中午/下午/傍晚/晚上/深夜）、上课/下课/放学/午休/晚自习/打工/吃饭等，必须与当前日期（星期几）和现在时刻相符。',
+    '例：现在周二上午 10:55，却写「刚下课」「放学路上」→ 不符合；周末写「在学校上课」→ 不符合；深夜写「去食堂吃午饭」→ 不符合。',
+    '没提具体时间，或写的是此刻正在/刚刚发生且对得上 → 符合。',
+    '只回一行：`符合` 或 `不符合：<一句话原因>`，不要别的。',
+  ].join('\n');
+  try {
+    const out = await phrase({
+      system: sys,
+      user: `此刻完整时间：${nowFullText(now)}\n\n小事：「${String(text ?? '').slice(0, 400)}」\n\n判断：`,
+      maxTokens: 80,
+      timeoutMs: 20000,
+    });
+    const s = String(out ?? '').trim();
+    if (/^符合/.test(s)) return { ok: true, why: '' };
+    if (/不符合/.test(s)) return { ok: false, why: s.replace(/^不符合[：:\s]*/, '').slice(0, 120) || '与当前时间不符' };
+    return { ok: !/矛盾|不一致|不对/.test(s), why: s.slice(0, 120) };
+  } catch (e) {
+    log.debug(`[日常事件] 时间核对调用失败（当通过）：${e.message}`);
+    return { ok: true, why: '' };
+  }
+}
+
 export async function compose(planObj, extra = {}) {
   const tpl = planObj?.template;
   if (!tpl) return '';
@@ -1095,6 +1132,7 @@ export async function compose(planObj, extra = {}) {
   } catch { /* 吃饭状态机不可用就当没有 */ }
   const lines = [
     todayLine ? `今天是：${todayLine}` : '',
+    `⏰ 现在是：${nowFullText()} —— 事件里提到的时间（时段/上课下课/放学/午休/吃饭等）必须和这个时间对得上。`,
     bdLine,
     bdLine
       ? `今天发生的事（**只是个方向**）：**今天有人过生日**（见上面那段）——` +
@@ -1155,20 +1193,37 @@ export async function compose(planObj, extra = {}) {
   //    用来核对"提示词到底长什么样"，或者把同一段提示词喂给别的模型比输出。
   if (extra.dryRun) return { system: extra.system ?? buildSystem(), user: lines.join('\n') };
 
-  const raw = await phrase({
-    system: extra.system ?? buildSystem(),
-    user: lines.join('\n'),
-    maxTokens: 260,
-    timeoutMs: 25000,
-  });
-  const tidied = tidyLifeText(raw);
-  // ⚠️⚠️ 2026-10-04 用户要求（「在剧情和事件里 saki 转述的话里，有大量的『我们谁也没XX』，
-  //    要转换一下」）⇒**生成后再过一次模型改写**，把那句套话换掉。
-  //    ⚠️ 为什么提示词拦不住：上面那句只说了「别用『谁也没…』这种套话**开头**」，
-  //      而实测冒出来的全在**句中/句末**（「…远远看见立希在马路对面，我们谁也没喊谁。」）
-  //      —— 规则压根没覆盖到。详见 `src/rewrite.js` 顶部。
-  //    ⚠️ 只有命中才花这一次调用；失败/长度异常一律退回上面这句原文。
-  return naturalize(tidied, { where: '一级事件' });
+  /* 生成 → 润色 → 用完整当前时间核对；对不上就带着原因打回重写（最多 4 次，仍不对不发） */
+  const now0 = Date.now();
+  const sys = extra.system ?? buildSystem();
+  let lastWhy = '';
+  let prevText = '';
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const retryHint =
+      attempt && lastWhy
+        ? `\n\n⚠️ 上一次写的「${prevText.slice(0, 120)}」跟当前时间对不上（${lastWhy}）。` +
+          `现在的时间是 ${nowFullText(now0)} —— 必须按这个时间重写一句，别写这个点上不可能发生的事。`
+        : '';
+    let raw = '';
+    try {
+      raw = await phrase({ system: sys, user: lines.join('\n') + retryHint, maxTokens: 260, timeoutMs: 25000 });
+    } catch (e) {
+      log.warn(`[日常事件] 生成失败（第 ${attempt + 1} 次）：${e.message}`);
+      lastWhy = `生成失败：${e.message}`;
+      continue;
+    }
+    const tidied = tidyLifeText(raw);
+    const candidate = await naturalize(tidied, { where: '一级事件' });
+    const chk = await checkEventAgainstTime(candidate, now0);
+    if (chk.ok) return candidate;
+    lastWhy = chk.why || '与当前时间不符';
+    prevText = String(candidate ?? '');
+    log.info(
+      `[日常事件] 生成内容对不上现在的时间（${nowFullText(now0)}）⇒ 打回重写（第 ${attempt + 1} 次）：${lastWhy} ｜「${prevText.slice(0, 60)}」`,
+    );
+  }
+  log.warn(`[日常事件] 连续 4 次都对不上当前时间（${lastWhy}）→ 这次不发`);
+  return '';
 }
 
 /**
