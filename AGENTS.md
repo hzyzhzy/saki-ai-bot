@@ -316,7 +316,7 @@ console.log('生成 '+(t.predicted_per_second??0).toFixed(1)+' tok/s | prefill '
 
 > ⚠️⚠️⚠️ **本节是"现在到底怎么跑的"的快照** —— 改架构、换号、换端口、加新组件，
 > **当次就更新这一节**。别让后来的会话（或我自己）照着一份过期的架构图去改代码 ✗
-> 最后更新：**2026-11-21 05:13**
+> 最后更新：**2026-12-17 03:55**
 
 ### 现状（一条号一条路，别混）
 
@@ -324,7 +324,7 @@ console.log('生成 '+(t.predicted_per_second??0).toFixed(1)+' tok/s | prefill '
 | --- | --- | --- | --- | --- |
 | `10000002` | **Saki（主号）** | **SnowLuma（SL）** | **3001** | ✅ 正式在用，稳定 |
 | `10000013` | **Anon（爱音）** | **客户端适配器（anode 座位）** | **6700** | ✅ 试验田，能跑 |
-| `10000014` | 第三个号 | SL | 3003 | ⚠️ **3003 没在听 ⇒ 这号现在是死的** |
+| `10000014` | 谷雨（工作号） | SL | 3003 | ✅ 在听（12-09~12-16 曾长期断线，12-17 02:33 恢复）；`privateWork.enable: true`；影子=队长=DSH 0.3（10726）`guyu-work` preset 会话 + AgentTeams；接单执行走 `src/agent-teams-job.js`（`QQBOT_WORK_ENGINE=headless` 可退回旧执行器）|
 
 **为什么这么分**：同一号在 SL 和座位两边登，腾讯按多端处理会踢下线（`C:\SnowLuma\config\runtime.json`
 的 `uinWhitelist` 里挂着那个号就是证据）⇒ **主号回 SL 保稳定，客户端模式先拿 Anon 试**。

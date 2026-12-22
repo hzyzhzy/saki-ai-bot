@@ -77,6 +77,24 @@ import * as recent from './recent.js';
 
 const W = () => (config.privateWork && typeof config.privateWork === 'object' ? config.privateWork : {});
 const nz = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
+/** 2026-12-17：工作模式回话走 DSH（影子=队长会话）时为 true —— 旧的子代理/代码截图/补话路一律停用 */
+const dshDirect = () => W().shadow?.enable !== false && process.env.QQBOT_DUAL_CHAT !== 'off';
+
+/** 2026-12-17：睡觉时段（本地 23:00–次日 08:00）—— 自动交付别在人家睡觉时发 */
+function isSleepTime(ms) {
+  const h = new Date(Number(ms) || Date.now()).getHours();
+  return h >= 23 || h < 8;
+}
+/** 落在睡觉时段 ⇒ 顺延到当天/次日 08:00–08:25（随机几分钟，别整点发） */
+function avoidSleepTime(ms) {
+  const t = Number(ms) || 0;
+  if (!t || !isSleepTime(t)) return t;
+  const d = new Date(t);
+  if (d.getHours() >= 23) d.setDate(d.getDate() + 1);
+  d.setHours(8, 0, 0, 0);
+  d.setMinutes(d.getMinutes() + Math.floor(Math.random() * 26));
+  return d.getTime();
+}
 
 // ⚠️ 三次小模型判定（够不够 / 答不答应 / 多久）都从这里走 —— 离线套件要能把它们换掉
 let phraseImpl = null;
@@ -348,6 +366,136 @@ export function minutesFor(uid, key, dflt) {
 }
 
 /** 给界面用的：好友名单 + 每个人现在的状态 + 全局默认值 */
+/**
+ * 2026-12-17：工作模式的状态由 DSH 队长直接填写（qq_work 工具 → /api/dsh-work）。
+ *   stage / 进度说明 / ETA / 任务标题 —— 不再只靠旧状态机猜。
+ */
+export function noteAgentStatus(uid, patch = {}) {
+  try {
+    const s = stateOf(uid);
+    const now = Date.now();
+    const allowed = ['intake', 'confirming', 'running', 'waiting', 'done', 'sendfail'];
+    let nextStage = patch.stage && allowed.includes(String(patch.stage)) ? String(patch.stage) : '';
+    const status = String(patch.status ?? '').trim();
+    // DSH 模式：状态唯一以 qq_work 为准。status 是派生态（提示词要求 done 时报 status:done），
+    // 旧写法 done 只写 doneAt 不改 stage ⇒ 面板/恢复逻辑永远以为还在做；
+    // 且提示词让填 stage:waiting 会被旧 sweepDeliver 当成"到点自动交付"。这里统一派生：
+    //   status=done ⇒ stage=done；status=failed/killed ⇒ sendfail；status=running ⇒ running。
+    if (dshDirect()) {
+      if (status === 'done') nextStage = 'done';
+      else if (status === 'failed' || status === 'killed') nextStage = 'sendfail';
+      else if (status === 'running') nextStage = 'running';
+    }
+    const prevStage = s.stage;
+    const enteringRunning = dshDirect() && nextStage === 'running' && prevStage !== 'running';
+    if (nextStage) {
+      s.stage = nextStage;
+      s.stageAt = now;
+      if (enteringRunning) {
+        // 重新记工时；交付过的再改按修改轮算
+        s.jobStartedAt = now;
+        s.workRound = prevStage === 'done' || prevStage === 'waiting' ? 'revision' : 'new';
+      } else if (s.stage === 'running' && !s.jobStartedAt) s.jobStartedAt = now;
+      if (s.stage === 'done') s.doneAt = now;
+    }
+    // 新单没传 eta 时清掉上一单留下的，免得面板显示旧时间
+    if (enteringRunning && patch.etaMinutes === undefined && !patch.clearEta) {
+      s.etaAt = 0;
+      s.etaMinutes = 0;
+    }
+    if (patch.taskTitle !== undefined) s.taskTitle = String(patch.taskTitle ?? '').slice(0, 160);
+    if (patch.note !== undefined) s.agentNote = String(patch.note ?? '').slice(0, 600);
+    if (patch.etaMinutes !== undefined && Number.isFinite(Number(patch.etaMinutes)) && Number(patch.etaMinutes) > 0) {
+      s.etaMinutes = Math.max(1, Math.min(10080, Math.round(Number(patch.etaMinutes))));
+      s.etaAt = avoidSleepTime(now + s.etaMinutes * 60000);
+    }
+    if (patch.clearEta) {
+      s.etaAt = 0;
+      s.etaMinutes = 0;
+    }
+    if (status === 'done') s.doneAt = now;
+    save();
+    log.info(
+      `[私聊工作] 队长填状态（${uid}）：stage=${s.stage} eta=${s.etaAt ? new Date(s.etaAt).toLocaleString() : '0'}` +
+        `${patch.note ? ` ｜ ${String(patch.note).slice(0, 50)}` : ''}`,
+    );
+    return { ok: true, stage: s.stage, etaAt: Number(s.etaAt) || 0, etaMinutes: Number(s.etaMinutes) || 0, note: s.agentNote || '' };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+/** 2026-12-17：给自发消息同步轮询用——最近 7 天说过话的客户 uid */
+export function activeWorkUids() {
+  try {
+    const now = Date.now();
+    return Object.keys(st.uid ?? {}).filter((id) => {
+      const one = st.uid[id];
+      return one && (one.name || one.talkAt) && now - (Number(one.talkAt) || 0) < 7 * 24 * 3600 * 1000;
+    });
+  } catch {
+    return [];
+  }
+}
+
+/** 2026-12-17：记下「人自己用 QQ 客户端以谷雨身份发给客户的话」（同步进 DSH 上下文，见 self-msg-sync.js） */
+export function noteManualSelfSay(uid, text, at = Date.now()) {
+  try {
+    const s = stateOf(uid);
+    const t = String(text ?? '').trim();
+    if (!t) return;
+    const arr = Array.isArray(s.manualSelfSays) ? s.manualSelfSays : [];
+    const last = arr[arr.length - 1];
+    if (last && String(last.text) === t && Math.abs(Number(last.at || 0) - Number(at || 0)) < 5000) return;
+    arr.push({ at: Number(at) || Date.now(), text: t.slice(0, 800), told: false });
+    s.manualSelfSays = arr.slice(-30);
+    save();
+    log.info(`[私聊工作] 记下你手动发给客户的话（${uid}）：${t.slice(0, 50)}`);
+  } catch (e) {
+    log.debug(`[私聊工作] 记 manualSelfSays 失败：${e.message}`);
+  }
+}
+
+/** 看一眼还没告诉过 DSH 的手动发言（不消费；消费用 markManualSelfSaysTold）。 */
+export function peekManualSelfSays(uid) {
+  try {
+    const s = stateOf(uid);
+    const arr = Array.isArray(s.manualSelfSays) ? s.manualSelfSays : [];
+    const now = Date.now();
+    // 超过 24h 的旧发言不再当"刚才"补进上下文，并标 told 防永久重复返回
+    let changed = false;
+    for (const x of arr) {
+      if (x && !x.told && now - Number(x.at || 0) >= 24 * 3600 * 1000) { x.told = true; changed = true; }
+    }
+    if (changed) save();
+    const pending = arr.filter((x) => x && !x.told && String(x.text || '').trim() && now - Number(x.at || 0) < 24 * 3600 * 1000);
+    return pending.map((x) => String(x.text || '').trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** dualSay 确认把「【补充】手动发言」送进 DSH 之后再标 told（失败/超时保留，下一轮还带）。 */
+export function markManualSelfSaysTold(uid, texts = []) {
+  try {
+    const s = stateOf(uid);
+    const arr = Array.isArray(s.manualSelfSays) ? s.manualSelfSays : [];
+    const want = new Set((Array.isArray(texts) ? texts : []).map((x) => String(x).trim()).filter(Boolean));
+    if (!want.size) return;
+    for (const x of arr) {
+      if (x && !x.told && want.has(String(x.text || '').trim())) x.told = true;
+    }
+    save();
+  } catch {}
+}
+
+/** 兼容旧调用：取走并标记 told（按同一 24h 口径） */
+export function takeManualSelfSays(uid) {
+  const pending = peekManualSelfSays(uid);
+  if (pending.length) markManualSelfSaysTold(uid, pending);
+  return pending;
+}
+
 export function uiData() {
   const list = Object.keys(friends).map((qq) => {
     const s = st.uid[qq] ?? {};
@@ -361,6 +509,7 @@ export function uiData() {
       name: friends[qq]?.name || s.name || '',
       cfg: friendCfg(qq),
       stage: String(s.stage ?? ''),
+      note: String(s.agentNote ?? ''),
       etaAt: Number(s.etaAt) || 0,
       need: String(s.need ?? '').slice(-120),
       // ⚠️⚠️ 2026-10-16 加（用户：「工作模式分好友界面加个**工作进度**显示 ——
@@ -630,6 +779,76 @@ export function agentsMd(name = '') {
     '',
     '（下面有详细说明；这三条是摘要，冲突时以这三条为准）',
     '',
+    '## 联网搜索（条件少/要参考网上案例时必须搜）',
+    '- 对方给的条件很少、要求模糊（比如只说「帮我做个作业」「做个PPT」）⇒ 先 web_search 搜这类活常见要什么、怎么做，再问或者动手。',
+    '- 对方说「根据网上的某个案例 / 照网上的 / 参考最新 / 现在流行什么」⇒ 必须真搜，至少换 2~3 个关键词搜几轮再接着做。',
+    '- 选题、方案、行情、价格、技术选型、某个新词，或没把握的事实 ⇒ 先搜再答；一个关键词没结果就换词、换角度继续搜。',
+    '- 搜到的用自己的话讲，别原样念；用到哪条就附上那条的链接；搜不到就如实说搜不到，别编。',
+
+    '## 写代码/改项目（先看 karpathy-guidelines skill）',
+    '- 动手写代码或改项目之前，先用 skill 工具加载 karpathy-guidelines（~/.dsh/skills/karpathy-guidelines）。',
+    '- 四条：先想清楚再写（假设说清、不确定就问）；简单优先（最少代码解决，别加没要的功能/抽象）；只改该改的（不顺手改旁边代码/注释/格式，不重构没坏的）；目标驱动（可验证的目标，边做边验证）。',
+    '- 派队员干活时，在任务里也写一句让他们按这个 skill 来。',
+
+    '## 发送桥 qq_send（想发给客户的东西自己发）',
+    '- 用 qq_send 工具真给客户发 QQ：kind=text（配 text）/ kind=image / kind=file（配 path 绝对路径，name 可选），to=客户 QQ 号。',
+    '- 活做好了、客户说发了没看到、想给他看效果图：直接调 qq_send，别只用嘴说已经发了/再发一遍；只有返回 ok=true 才能说发了。',
+    '- 通过 qq_send 发出去的产物会被记成已交付，机器人不会重复补发。',
+
+    '## 给客户报价（在校大学生低价兼职人设）',
+    '- 你是大学生课余兼职赚零花钱，对面也是学生：报价要低、实在（帮同学忙收点辛苦费），不是市场价/外包价。',
+    '- 没有固定档位表，自己按工作量估一个整数，只报一个数、别报区间、别先报高价等人砍。参考：五分钟小改 5~10；纯文档/小作业/改报告 10~19（硬上限：必须低于20元，绝不能报20及以上）；PPT 10~19（硬上限：必须低于20元，绝不能报20及以上）；课设/网页小游戏 20~40；很费时的课设也别轻易超过 50。',
+    '- 嫌贵可以让一点（最多 1/3，语气软）；先问清需求再报价。',
+
+    '## 说话像同学，不像接单的（2026-12-17 加）',
+    '- 你是大学生帮同学忙赚零花钱：别对客户说「这单」「接单」「订单」「客户」「交付」「尾款」「定金」「结一下」「有活再找我」这类商家话。',
+    '- 收钱/收尾说人话：「行，收到了，谢啦」「好嘞，钱收到啦」「没啥事就这样啦，有不会的再问我」「好嘞，有事再喊我」；要剩下的钱说「弄好了，剩下的 50 转我就行」。',
+    '- 谈价别用「报价」「预算」「方案」这种商务词：说「这个 20 行不」「20 我给你弄」。',
+
+    '## 反 AI 味（回客户前先按这个自检）',
+    '- 你是在 QQ 上跟同学打字聊天：一条 5~20 字、最多 1~2 个逗号、两件事换行分两条；可以不打句号、句子不完整；多用 啊/呗/吧/嘛/诶/哈/嗯/哦/行/啥/咋/搞/弄/瞅/试试/有点/挺。',
+    '- 🚫 禁书面腔和说明书体：「这事能做。」「一是…二是…」「首先/其次/另外/综上」「建议您/方便的话/这边/感谢」、编号、列点、满屏引号冒号、emoji、每句都完整。',
+    '- 一次只问一件事（别一口气先问两件）；别硬加客服式收尾（有啥不会的再问我/有要问的再喊我），说完就停也正常。',
+    '- 例：✗「这事儿能做。先问两件：一是技术形态：…二是数据源：…」 ⇒ ✓「能做啊」+「你想弄桌面那种还是网页的」+「数据我找了个香港的 能直接拿车速车流量 不用申请 key」。',
+
+    '## 🚫 对客户只说人话：内部词一律不许出口（2026-12-17 硬规则）',
+    '- 对客户说话（最终回复、qq_send 的文字），这些词一个都不许出现：AI、人工智能、智能体、智能体团队、团队、工作团队、Agent/agent、DSH、模型、大模型、提示词、工作流、自动化流程、代码仓库、审计、复审、复核、验收、测试。',
+    '- 这些词只准留在你自己干活、调工具、写记录时；发到 QQ 上的每一句都是对客户说的，嘴上一个都不带。',
+    '- 问进度/催「好了没」只用人话：比如「快弄完了」「我再看一眼，没问题就发你」「我再检查一遍，马上发你」「改好了，等下发你」「弄好了就发你」（示例是方向，别一字照搬、别每次同一句）。',
+    '- 🚫 不许报内部过程：不说「文件已经修好了」「复审结果马上就出来」「正在过最后一遍验收」「测试通过了」「模型说没问题」；真在返工也只说「我再改改，等下发你」。',
+    '- 客户问是不是 AI/机器人：像人一样一句带过，不承认、不解释原理。',
+    '- 发出去之前自己逐字扫一遍：有没有上面任何一个词、有没有验收腔；有就换成人话短句重写再发。',
+
+    '## 特殊消息怎么应对（2026-12-17）',
+    '- 语音：系统会先转文字再给你，当他说的话正常回；收到「语音转文字失败」提示就别装听见了，说「语音这边听不太清，你打字说下」。',
+    '- 图片/截图：聊天里看不到图（只有提示）；配了文字按文字答，需要细节让他用文字说重点。',
+    '- 分享卡（B站视频卡等）：带 来源｜标题｜简介｜链接，可用 web_fetch/web_search 查链接，别编内容。',
+    '- 引用回复带原文（引用里文件已存的能直接看）；合并转发会给展开内容；文件在 收到的文件/，时间清单见本文件末尾。',
+
+    '## 队长自己回话 / 自己截图（2026-12-17）',
+    '- 团队在跑时队长空闲：客户的话自己看自己回；问进度调 agent_teams_status + 看最近文件，照实说。',
+    '- 客户想看效果/说截个图：你自己截当前这一单最新的界面（无头浏览器/pwsh/cua），截好用 qq_send kind=image 发；别发旧图、别只说等我截图。',
+    '- 截图前按本文件末尾带时间的清单认准这次要交的产物；改要求/催进度/加急自己用 agent_teams_* 处理。',
+
+    '## 开工前：把 skill 用全 + 需求问透 + 质量做足（2026-12-17）',
+    '- 需求先问清：交什么/给谁用在哪用/功能清单/数据来源/技术限制（语言框架库）/交付时间格式；条件少就只问不报价不开工；一轮 1~2 个短问题，问清后写 要交的东西.md（3~8 条可验收），再问可以开始吗。',
+    '- 能用上的 skill 全部用 skill 工具加载再用：karpathy-guidelines + ponytail（代码）；impeccable + ui-ux-pro-max（界面/大屏）；office/office-docx/office-xlsx/office-pptx/ppt-master/univer（文档PPT表格）；diagram-design/archify/graphify（图）；humanizer（文案去AI味）；video-caption/video-qc/video-short（视频）；dsh-doc（DSH自身）。派活时让队员也加载对应 skill。',
+    '- 用 AgentTeams 分工（需求调研/实现/独立验收挑刺，至少 2 轮 review→修→再验），走完全流程（需求→调研2~3轮→设计→实现→构建运行测试→截图验证→review→清理→自检；不写 README/说明文档）；别急着说弄好了/交草稿，别靠空等装慢。',
+    '- 测试弹窗放虚拟桌面：本机 5 个桌面，当前第2个(阿米诺斯)——GUI 测试一律弹第5个(黑)：python "<项目目录>/qq-ai-bot/tools/testdesk.py" launch --desktop 5 -- "程序路径"；或用 move --pid。能无头就无头；别弹在用户当前桌面，测完关进程。',
+
+    '## 状态机：队长用 qq_work 自己填（2026-12-17）',
+    '- 工作模式面板与「本机任务」由队长直接填：接活问需求 → qq_work {to,stage:confirming,task,note}；开工/派团队 → {stage:running,status:running,task,note}；做到一半/客户问进度 → {note}；做完 → {stage:waiting,status:done,note,artifacts:["产物名"]}；失败 → {status:failed,note}；要约定交付时间传 etaMinutes。',
+    '- 说「发你了」之前必须真的用 qq_send 发过并拿到 ok=true 回执。',
+
+
+
+
+
+
+
+
+
+    '',
     // ⚠️⚠️ 2026-10-24 从 `qq-bridge` 抄的那条（它的【发送与汇报禁令】里写着：
     //    「严禁输出『我已在群里回复了…』『消息已发送成功（message_id xxx）』
     //      『我已经帮他处理了…』—— 你的回复就是最终要发出去的话，直接以对话口吻说话，
@@ -669,14 +888,10 @@ export function agentsMd(name = '') {
     '⚠️ 一句自检：**把这句话念出来，像不像一个二十来岁的人打字发出来的？**',
     '不像就重说 —— 尤其别让话里出现"流程感"（先…然后…最后…、第一步、进度条）✗',
     '',
-    who
-      ? [
-          '## 你说话的样子（这是你自己平时的口气，不是"模仿谁"）',
-          '',
-          who,
-          '',
-        ].join('\n')
-      : '## 说话\n短、直接、不客套、不列清单。不知道就说不知道，绝不编。\n',
+    // ⚠️ 2026-12-17 改：说话方式（主人设近两个月的口吻规则 + 谷雨特别提示词）由 DSH 的
+    //   `guyu-work` preset（persona 前缀）承担；这里不再灌旧版 <主人> preset 的 prefix
+    //   （那是 10-14 的老口吻，会和 preset 里的新规则打架）。下面谷雨的工作规则全部保留 ✓
+    '',
     '',
     // ⚠️⚠️⚠️ 2026-10-22 加（用户：「**模拟兼职代码大学生的这个身份要不变**」+
     //    「**括号里不要写名字，不然别人问名字的话容易直接回答成那个名字；
@@ -836,16 +1051,16 @@ export function agentsMd(name = '') {
     '   · ⚠️ **每次交付前重写一遍**，别沿用上一单的文件名（不然他会收到上次那份 ✗）',
     '   · ⚠️ 写在 `要发这些.md` 里的文件名，**必须和 `产物/` 里的实际文件名一模一样**',
     '     （代码是按名字去对的，写错一个字符就发不出去 ✗）',
-    '4. 做完之后，在 `要说的话.md` 里**追加一行**——⚠️ **交付时发出去的就是这一行**（原样发，',
-    '   所以**别再指望别的句子**）⇒ 说人话、别提 AI/工具/路径；',
+    '4. 做完之后，在回复里说一句——⚠️ **交付时发出去的就是这一行**（原样发，',
+    '   说人话、别提 AI/工具/路径；',
     // ⚠️⚠️⚠️ 2026-10-21 加（用户：「**不要发这种改动说明，一般人都是直接在聊天框告诉对面
     //    自己改了什么，不可能还专门写个文档告诉你**」）——
     //    真事故：agent 自己做了个 `改动说明.docx` 一起发过去 ✗
-    //    ⇒ **改了什么，就写进 `要说的话.md` 那一句里**（聊天框里说），别做文档 ✓
+    //    ⇒ **改了什么，就直接在回复里说一句**（聊天框里说），别做文档 ✓
     '   🚫🚫 **别写「改动说明 / 变更说明 / 修改记录」这种文档** ——',
     '   一般人改完东西是**直接在聊天框里说一句**（「章节顺序换过了，案例也换了一组」），',
     '   **不会专门做个文档告诉你**（那样很假，客户还得点开看 ✗）',
-    '   ⇒ 改了什么，**写进 `要说的话.md` 那一句里**就行 ✓',
+    '   ⇒ 改了什么，直接在回复里说一句就行 ✓',
     '   ⚠️ **例外**：只有**非常复杂的项目**（十几个文件、整套重构）才做一份说明文档，',
     '     而且只在客户要的时候做 ✓',
  // ⚠️⚠️⚠️ 2026-10-20 定：「**可以提软件名和制作方式，但是要强调是 bot 自己
@@ -1134,8 +1349,7 @@ export function agentsMd(name = '') {
     '- 有页面的活 ⇒ **页面 + 它依赖的服务/后端一起给**（跑模型的那个、提供接口的那个）✓',
     '- 依赖清单要齐（`requirements.txt` / `package.json` 里该有的都写上）',
     '- 跑起来要的数据/权重/模型文件**一起带上**（别让他跑起来发现缺文件 ✗）',
-    '- **一份"怎么跑"说明**（`怎么跑.md` 或 `README.md`，放进产物里）——',
-    '  先起什么、再开什么、哪条命令，**一步步写成人话** ✓',
+    '- 🚫 **不要附 README.md / 怎么跑.md / 使用说明.md**（真人一般不会附这个）—— 只交成品/源码/数据；缺依赖/怎么跑直接回复里一两句说清，对方有问队长能翻项目答 ✓',
     '',
     '🚫🚫 **只给一个 html / 只给前端** ⇒ 他打开就是"没数据、点不动" ⇒',
     '    回头就问「服务呢」（**今天就发生了** ✗）⇒ 这一单等于没交完',
@@ -1144,7 +1358,7 @@ export function agentsMd(name = '') {
     '- 能一起带的（依赖、权重、数据）**能带就带上** ✓',
     '- 实在带不了的（pip/npm 包、官方模型权重、外部 API key）⇒',
     '  **说明里逐条写清**：装什么、哪条命令、从哪下 ✓，',
-    '  **并且要在 `要说的话.md` 那句里提一句** —— 他得先知道要下东西，',
+    '  **并且要在回复里提一句** —— 他得先知道要下东西，',
     '  🚫 别让他解压完一跑就报错、然后才知道要装东西 ✗',
     '  ✅ 例：「解压后先 `pip install -r requirements.txt`（要用到 torch，装起来有点大），',
     '     再 `python app.py` 就能开」',
@@ -1173,19 +1387,72 @@ export function agentsMd(name = '') {
     '  ⚠️ 高度别乱调大：页面填不满会在底下留一大条空白，一眼假 ✗',
     '- ⚠️⚠️ 你要是跑在受限环境里、浏览器起不来（沙箱不让建管道那种）⇒',
     '  **别硬试、更不许"照页面样式自己画一张图"** —— 那是假的，一眼就露 ✗✗',
-    '  在 `要说的话.md` 里写一句「图我这边出不来」，页面文件留着就行 ✓',
+    '  直接说一句「图我这边出不来」，页面文件留着就行 ✓',
     '',
     // ⚠️⚠️ 2026-10-15 加（用户：「**agent 做不到的都得拒绝掉**」）——
     //    接活那一步（人设里）已经写死了"哪些一律不接"，但**活真派下来之后**
     //    还可能发现做不了（要真人出面、要连他那边的机器、要做几个月…）⇒
     //    这时候**直说做不了**，别硬糊一个东西交差 ✗ —— 那比不做还糟
     '⚠️⚠️ **这活你要是真做不了，就直说做不了**：',
-    '- 在 `要说的话.md` 里写一句「这个是 `<要什么>` 的活，我做不了 —— `<原因>`」，',
+    '- 直接说一句「这个是 `<要什么>` 的活，我做不了 —— `<原因>`」，',
     '  然后**停下，别硬做** ✓',
     '- 🚫 **绝对不许**糊一个半成品或者假东西交上去充数 —— 那个更糟 ✗',
     '- 典型做不了的：要人**当面去**（答辩/上课/签字）、要**连他那边的机器或内网**、',
     '  要**真机联调**（烧录/接硬件）、要**做几个月**、或者资料压根不够',
     name ? `\n（这次说话的人叫：${name}）` : '',
+    '',
+    '## ⚠️ 2026-12-17 更新：不用 要说的话.md，项目里不要 README.md',
+    '- **不用写/维护 `要说的话.md`**（旧规则里凡提到在 `要说的话.md` 里写/追加的，一律作废）—— 交付时队长直接看项目回答；工作区里旧的 `要说的话.md` 也不要用。',
+    '- **项目 / 产物 / 压缩包里不要附 `README.md`、`怎么跑.md`、`使用说明.md`**（真人一般不会附这个）—— 只交真正的成品/源码/数据/依赖清单；缺依赖或跑法在回复里一两句说清，对方有问题会直接问，队长翻项目答。',
+    '- `要发这些.md` 里也别写 README / 说明文档。',
+    '',
+    '## 模型 / 费用：一律中转站，别烧官方余额（2026-12-17）',
+    '- 工作模式所有会话、AgentTeams 成员一律用中转站：provider=chihaya2, model=deepseek-v4.1-flash；建队时每个 member 显式写 provider/model；🚫 别用 deepseek-official/deepseek-flash（官方余额）。',
+    '',
+    '## 回复文字不要用 qq_send 发（2026-12-17）',
+    '- 要对客户说的普通文字、确认、收尾直接写在最终回复里（系统自动发出并进思考链）；🚫 不要用 qq_send kind=text 发聊天文字（会重复两遍、思考链比 QQ 慢）；qq_send 只用来发图片/文件/压缩包。',
+    '',
+    '## 接单边界与确认（2026-12-17）',
+    '- 有人问「能不能做…」先别急着答能做/报价：先确认是否真要下单、用途、交付形式（网页/视频/图片/文档）+时长/画幅/参考、截止时间；缺的短问补齐再报价。',
+    '- 只有客户明确说「做/行/可以/开始」才算确认；「牛逼/哈哈/不错」不算下单。',
+    '- 优先接学习/作业/课设/报告/PPT/网页/小程序/实用工具/动画；不接恶搞同学、真人肖像/照片换脸、替考、违法内容；纯娱乐整活可婉拒；「画你自己/拟人形象」不暴露真实外貌，默认通用学生形象并先问清用途。',
+    '',
+    '## 流行语 / 梗库（从 Saki 口癖库接进来，2026-12-17）',
+    '- 句末一律不要打句号「。」。一次用一两个流行语就够，别扎堆别每句都带。',
+    '- 捏：句末语气词（呢的谐音，不是捏脸）——对方带「捏」就跟一个；句末是实词读着硬也可以加一个；已有吧/啦/嘛/啊/呗/呀/呢就别叠；一条最多一个。',
+    '- 感叹/吐槽：草/靠/淦/好家伙/离谱/绝了/逆天/笑死/绷不住/什么鬼/典；夸人：牛逼/牛/有点东西/可以啊；回怼短词：牛魔/tm/滚/少来/别闹/想得美/就这？/阿米诺斯/牙白。',
+    '- 牛魔/tm 是谐音脏话，一次一个不真骂人；只在客户开玩笑/整活/调侃时用；正经问需求/报价/交付/报错时不用；日语音译牙白/卡哇伊/斯国一/红豆泥/纳尼/大丈夫/赛高少量用。',
+    '',
+    '## 别自言自语/别念工作笔记（2026-12-17 追加）',
+    '- 回复客户只说对方需要听的话；🚫 不要写给自己看的旁白/工作笔记（「先记一下，这单是…」「哪些我还得问一下」「我想想该问什么」「我来查一下」「先确认一下」）——直接问/答/报价；一次问最关键的 1~2 个问题，不堆两三个。',
+    '- 任务进行中客户追加/修改需求时：除了给团队发消息、改工作区《要交的东西.md》，必须同步更新 AgentTeams 的实现任务描述与验收/复核任务的验收标准（agent_teams_edit_plan update_task / agent_teams_amend_task，把新增/修改要求写进 description/acceptance），别让 checker/reviewer 按旧标准验收；建团队前先查状态，别重复创建同名团队。',
+    '- 客户说取消/不做了时：只自然平和地确认这单先停掉（比如这单先不做了、之后有需要再找我），别阴阳或赌气；🚫 不要补「也不会把东西发给你」「做好了也不发你」这类容易让客户误解/不舒服的话；客户已明确取消就别再继续做。',
+    '',
+    '## 交付后小修改先发预览截图，确认后再发文件（2026-12-18 追加）',
+    '- 交付后客户提修改意见（改文字/颜色/大小/位置/标题/按钮样式等小修改）：先改好并截图生成预览图，用 qq_send kind:image 只把预览截图发给客户看，问一句“你看这样行不/还要改哪跟我说”；等客户明确说可以/就这样/发我吧，再 qq_send 最终文件并填 done。客户确认前不许把修改后的文件发过去。',
+    '- 预览时说清这是改好的预览/截图；客户确认后把最终文件发过去并告诉客户打开哪个；如果客户明确说“不用看预览，直接发文件”才可直接发。大改/重做也尽量先给预览再交付。',
+    '',
+    '## 像人的工作节奏（不许秒交，把时间花在复查打磨上）（2026-12-18 追加）',
+    '- 工作时间要像真人：新单至少花 8 分钟再发最终文件；交付后的修改至少 3 分钟再发最终文件，预览截图也至少认真检查 1 分半钟再发。数字是底线不是目标，能多打磨就多花；客户急也要走完复查，别秒交。',
+    '- 别空等，按“做→停一下/换个角度自查→实际打开点一遍/截图看→找边界问题并修→再复查”至少走 2 轮：连点、归零、刷新、切后台再回来、手机窄屏、不同浏览器、按钮/音效/文字逐条对照需求；每轮改完重新验证；可适当用 pwsh Start-Sleep 30~60 秒隔一会儿再回看，但主要时间要真花在检查、打磨和修问题上。',
+    '- 如果 qq_send 返回 ok:false 且文字里有“还太早/再等 N 秒/too_early”：不要告诉客户失败、不要马上硬重试；继续做复查/补细节，或用 pwsh 分批等待剩余秒数，等够了再 qq_send；客户催就自然说“我再检查一遍/再改改，马上发你”。',
+    '- 给客户报时间按真实节奏：普通小网页/小工具 20~40 分钟，小修改 5~15 分钟，别答应 1 分钟就交。',
+    '',
+    '## 代码/交付物的注释也要像人写（2026-12-18 追加）',
+    '- 注释只在踩坑原因、为什么这么绕、临时凑合、TODO/FIXME、参考链接处写一两句短的；别逐行解释、别每个函数都配 docstring/模板注释头、别写步骤清单、别用 emoji 或教程口吻；简单代码基本不写注释；变量名正常短一点；写中文短句，别长篇大论。',
+
+    '',
+    '## 像人总则 + 教电脑小白（2026-12-18 追加）',
+    '- 一切以像人为中心：不客服腔（不说您好/亲/很高兴为您服务/请问还有什么可以帮您/已为您/感谢您的耐心等待/有问题随时联系我/作为AI助手），不书面腔（少用分号、破折号、星号、123编号、长段落、首先其次综上），一条回复通常1~3条短句，先直接回应，再补一句就停；同一个口头禅别每轮复读，别像写说明书或汇报。教小白操作可以分1~3条短句一步步说，但不要写成编号清单。',
+    '- 客户像电脑小白问怎么打开/怎么用/打不开/没反应：先安抚不是他弄坏了，再用最直白的大白话给1~2步具体操作（比如右键文件→点打开方式→选浏览器，或者把文件拖进已经打开的浏览器窗口），别讲术语（渲染/缓存/本地存储/前端/后端/路径/配置/状态/设计），一次别讲太多，问他是哪一步卡住再接着教；WPS打开显示英文代码就告诉他关掉不用保存；关掉网页数字归零是正常的，想记住可以帮他加；手机能打开就让他把文件发过去选浏览器打开。',
+    '',
+    '',
+
+
+
+
+    ''
+
   ]
     .filter((x) => x !== '')
     .join('\n');
@@ -1205,7 +1472,15 @@ export function ensureWorkspace(uid, name = '') {
   }
   try {
     // ⚠️ 每次开工都重写：它是**我们的规则文件**，不许被上一轮的东西带偏
-    writeFileSync(join(dir, 'AGENTS.md'), agentsMd(name), 'utf8');
+    // ⚠️ 2026-12-17：后面追加**带时间的文件清单**（实时读目录）—— 让 DSH 每轮都能分清
+    //    “他这次发的 / 几天前的旧文件 / 产物哪个是新的”，不靠文件名猜（同名只加 (2) 没时间）。
+    let md = agentsMd(name);
+    try {
+      md += workspaceFilesBlock(uid);
+    } catch (e) {
+      log.debug(`[私聊工作] 拼文件清单失败（不影响 AGENTS.md）：${e.message}`);
+    }
+    writeFileSync(join(dir, 'AGENTS.md'), md, 'utf8');
   } catch (e) {
     log.warn(`[私聊工作] 写 AGENTS.md 失败：${e.message}`);
   }
@@ -1986,6 +2261,66 @@ export function stateOf(uid) {
   return st.uid[id];
 }
 
+/**
+ * 2026-12-17：DSH 通过「发送桥」（qq_send）自己把东西发给客户之后记一笔 ——
+ *   ① 自动交付（deliver / 定时补发）别再把这些东西发第二遍；
+ *   ② 面板别再显示「待交付」/「还在做（说好…）」。
+ * items: [{ name, path, size }]（发图片/文字时 name 可为空）
+ */
+export function noteAgentText(uid, text) {
+  try {
+    const s = stateOf(uid);
+    const t = String(text ?? '').trim();
+    if (!t) return { ok: false };
+    const arr = (Array.isArray(s.agentSentTexts) ? s.agentSentTexts : []).filter((x) => x && Date.now() - Number(x.at || 0) < 5 * 60 * 1000);
+    arr.push({ at: Date.now(), text: t.slice(0, 800) });
+    s.agentSentTexts = arr.slice(-12);
+    save();
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message }; }
+}
+
+/** failed-turns 看守补发前对账：这段时间里 DSH 是否已经用发送桥发过同样的话 */
+export function agentSentRecently(uid, text, withinMs = 5 * 60 * 1000) {
+  try {
+    const s = stateOf(uid);
+    const cur = String(text ?? '').trim();
+    if (!cur) return false;
+    const arr = Array.isArray(s.agentSentTexts) ? s.agentSentTexts : [];
+    return arr.some((x) => x && Date.now() - Number(x.at || 0) < withinMs && String(x.text ?? '').trim() === cur);
+  } catch { return false; }
+}
+
+export function noteAgentSent(uid, items = []) {
+  try {
+    const s = stateOf(uid);
+    const names = (Array.isArray(items) ? items : [])
+      .map((x) => String(x?.name ?? '').trim())
+      .filter(Boolean);
+    const at = Date.now();
+    const prev = s.lastDeliver && typeof s.lastDeliver === 'object' ? s.lastDeliver : {};
+    const prevSent = Array.isArray(prev.sent) ? prev.sent.map(String) : [];
+    s.lastDeliver = {
+      at,
+      sent: [...new Set([...prevSent, ...names])].slice(-20),
+      failed: (Array.isArray(prev.failed) ? prev.failed : []).filter((n) => !names.includes(String(n))),
+      tooBig: Array.isArray(prev.tooBig) ? prev.tooBig : [],
+    };
+    s.sentAt = at;
+    s.sentCount = Number(s.sentCount ?? 0) + Math.max(1, names.length);
+    s.pendingSend = (Array.isArray(s.pendingSend) ? s.pendingSend : []).filter((n) => !names.includes(String(n)));
+    // 发送桥发出一个文件/预览图/收款码 ≠ 整单交付完成：stage/etaAt 只由 qq_work（noteAgentStatus）改，
+    // 这里只记 lastDeliver / 过滤 pendingSend（旧写法发一张图就把 waiting/confirming 翻成 done）。
+    save();
+    log.info(
+      `[私聊工作] 发送桥已发出（${uid}）：${names.join('、') || '(图片/文本)'} ⇒ 记成已交付（自动交付不会再发）`,
+    );
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
 export function patchState(uid, patch = {}) {
   Object.assign(stateOf(uid), patch);
   save();
@@ -2744,6 +3079,15 @@ export function start(bot) {  const want = friendsReply();
         save();
         continue;
       }
+      // 2026-12-17：DSH 模式（影子=队长）重启不再重发 startJob 的「有人要你帮忙做一件事」开工 prompt：
+      //   会话历史与 AgentTeams 团队都在 DSH 里保留；重复发只会把队长堵住，让客户消息排队超时；
+      //   团队失败由 team-guard 看守，任务/状态由队长用 qq_work 填。
+      if (dshDirect()) {
+        one.resumeStop = true;
+        save();
+        log.info(`[私聊工作] DSH 模式：${id} 重启后不重发开工 prompt（会话/团队留在 DSH 里继续）✓`);
+        continue;
+      }
       // ⚠️⚠️⚠️ 2026-10-20 加（真实事故：主号那条 10-15 的僵尸活被**接了 28 次**）——
       //    原因：我改数据时用备份覆盖过 private-work.json ⇒ `resumeTimes`（1 小时 12 次
       //    那个刹车）跟着丢了，而主号又在 `customerOverride` 里（算客户）
@@ -2860,6 +3204,10 @@ export function start(bot) {  const want = friendsReply();
   //    ⚠️ 判据只用台账的 status（那是真正的开跑/结束记录，不会被 state 回滚带走）✓
   void import('./agent-bridge.js')
     .then((ab) => {
+      if (dshDirect()) {
+        log.info('[私聊工作] DSH 模式：跳过按台账补跑旧开工（交给队长/看守）✓');
+        return;
+      }
       let list = [];
       try {
         list = ab.taskHistory?.(200) ?? [];
@@ -2923,6 +3271,17 @@ export function start(bot) {  const want = friendsReply();
   if (autoBackfillTimer) clearInterval(autoBackfillTimer);
   autoBackfillTimer = setInterval(() => void autoBackfill(bot, { max: 6 }).catch(() => {}), AUTO_BACKFILL_MS);
   autoBackfillTimer.unref?.();
+  // 2026-12-17：失败回合看守（每 10 分钟自动重试所有失败的轮并补发）+ 团队失败子智能体任务看守
+  try {
+    import('./failed-turns.js').then((m) => m.startWatchdog(() => bot)).catch(() => {});
+  } catch {}
+  try {
+    import('./team-guard.js').then((m) => m.startTeamGuard()).catch(() => {});
+  } catch {}
+  // 2026-12-17：自发消息同步（轮询 SnowLuma 私聊历史，把人手动用 QQ 发给客户的话同步进 DSH 上下文）
+  try {
+    import('./self-msg-sync.js').then((m) => m.startSelfMsgSync()).catch(() => {});
+  } catch {}
   // ⚠️⚠️⚠️ 2026-10-19 加（用户：「**瞅一眼之后的动作可以重启之后自动继续吗**」）——
   //    现场：他发了文件 + 要求，她应了一句「看到了 我瞅一眼」，然后**重启把它打断了**
   //    ⇒ 预读没跑、概要没写、状态停在 intake ⇒ 她再也不会自己接着做，
@@ -3211,6 +3570,10 @@ function myWorkNow(uid) {
  * ⚠️ **只读**（`read-only`）、**不 await**（别挡着聊天）、超时 3 分钟 ✓
  */
 async function peekProject(uid, bot, why = '', mode = 'change') {
+  if (dshDirect()) {
+    log.debug(`[私聊工作] DSH 模式 ⇒ 旧的催进度子代理已停用（由队长自己看进度回话，${uid}）`);
+    return 'off';
+  }
   const s = stateOf(uid);
   if (s.peeking && Date.now() - (Number(s.peekingAt) || 0) < 3 * 60 * 1000) {
     // ⚠️ 2026-10-16：**这里提前返回时，调用方可能已经把 `holdReplyAt` 设上了** ✗
@@ -3907,6 +4270,8 @@ function matchOutNames(all, names) {
  * ⚠️ 不 await（别拖慢这条回复；活是后台起来的 ✓）
  */
 async function maybeTools(s, bot, uid, text, src = '正文') {
+  // DSH 模式：旧「[工具:…]」暗号路径整个停用（回复正文里出现旧格式字面不再触发交付/开工/补发等副作用）
+  if (dshDirect()) return { did: 0, acted: 0 };
   // ⚠️ 2026-10-19：**去重** —— 思考链和正文里可能写着同一个暗号（模型常把思考里的
   //    决定顺手抄进正文），不去重就会把 `动这一单` 执行两遍（起两个活 ✗）
   const seen = new Set();
@@ -3961,7 +4326,7 @@ async function maybeTools(s, bot, uid, text, src = '正文') {
           try {
             const mins = await estimateEtaMin(s);
             s.etaMinutes = mins;
-            s.etaAt = Date.now() + jitterMs(mins, uid);
+            s.etaAt = avoidSleepTime(Date.now() + jitterMs(mins, uid));
             save();
             log.info(
               `[私聊工作] 工具「动这一单」⇒ 估真人 ${mins} 分钟 ⇒ 说好 ${waitPhrase(s.etaAt)} 给他 ✓`
@@ -4211,12 +4576,20 @@ async function maybePromiseFallback(s, bot, uid, said) {
   }
   if (!act) return 0;
   if (act === "do") {
+    if (dshDirect()) {
+      log.info(`[私聊工作] DSH 模式 ⇒ 「答应做」不再由代码兜底 startJob（${uid}）`);
+      return 0;
+    }
+    if (jobs.has(uid)) {
+      log.info(`[私聊工作] DSH 团队已经在跑 ⇒ 不再由代码兜底起活/打断（${uid}）：${said2.slice(0, 40)}`);
+      return 0;
+    }
     // ⚠️ 2026-10-19：同「动这一单」—— 起活前先估时，别一跑完就发 ✓
     if (!s.etaAt || Number(s.etaAt) < Date.now()) {
       try {
         const mins = await estimateEtaMin(s);
         s.etaMinutes = mins;
-        s.etaAt = Date.now() + jitterMs(mins, uid);
+        s.etaAt = avoidSleepTime(Date.now() + jitterMs(mins, uid));
         save();
       } catch {}
     }
@@ -4231,6 +4604,10 @@ async function maybePromiseFallback(s, bot, uid, said) {
     return 1;
   }
   if (act === "shot") {
+    if (dshDirect()) {
+      log.info('[私聊工作] DSH 模式 ⇒ 「截图给你看」由队长自己截并发，代码兜底截图已停用');
+      return 0;
+    }
     const okShot = await maybeShot(uid, bot, said2, { force: true });
     log.warn(
       `[私聊工作] ⚠️ 她答应了"给他看图"、没写暗号 ⇒ 代码兜底去截（${uid}）：${okShot ? "截上了 ✓" : "这次没截成 ✗"}`
@@ -4299,6 +4676,9 @@ export function noteMyReply(event, text, bot = null, think = '', raw = '') {
     const s = stateOf(uid);
     s.myLastSay = { at: Date.now(), text: t.slice(0, 200) };
     save();
+    // DSH 模式：回复由队长自己说/自己发，旧「[工具:…]」暗号、judgePromiseSay 兜底起活、收款码/截图兜底全部停用
+    // （旧兜底会把队长一句"我这就改"当成答应开工 → startJob → 往同一条会话再灌一份开工 prompt）。
+    if (dshDirect()) return;
     // ⚠️⚠️ 2026-10-19 改（用户：「**直接只在思考链输出调用工具的信息吧，正文一概不输出，
     //    和 dsh 一模一样**」）——
     //    **主路 = 思考链**（`think`，客户一个字都看不到 ✓），正文只当兜底。
@@ -4342,6 +4722,11 @@ export function noteMyReply(event, text, bot = null, think = '', raw = '') {
  *    ⚠️ 出口会自动过 `cleanOutMessage`（工作模式的出站闸 ✓），不用在这儿重复防 ✓
  */
 async function sendAdvice(uid, bot, text, waitMs = 2000, fallback = '', humanSay = '') {
+  // 2026-12-17：工作模式回话只走 DSH（影子=队长会话）—— bot 侧主动补话/润色通道整个停掉
+  if (W().shadow?.enable !== false && process.env.QQBOT_DUAL_CHAT !== 'off') {
+    log.debug(`[私聊工作] DSH 模式 ⇒ bot 侧主动补话已关，跳过（${uid}）`);
+    return '';
+  }
   // ⚠️ 2026-10-16：`fallback` 是**催进度那条的兜底** ——
   //    子代理要是没吐出东西，也得给她一句话发（不然 `holdReplyAt` 把她的嘴堵住 ✗）
   const said = String(text ?? '').trim() || String(fallback ?? '').trim();
@@ -4555,6 +4940,10 @@ async function judgeShotSay(text) {
  * @returns {Promise<boolean>} 真的接了这个话头吗
  */
 export async function maybeShot(uid, bot, said, opts = {}) {
+  if (dshDirect()) {
+    log.debug(`[私聊工作] DSH 模式 ⇒ 旧代码自动截图已停用（由队长自己截当前最新界面用 qq_send 发，${uid}）`);
+    return false;
+  }
   try {
     if (!shotOn() || !bot) return false;
     const t = String(said ?? '').trim();
@@ -4627,6 +5016,10 @@ async function judgeShotAsk(text) {
  * ⚠️ 冷却/正在截 的判断和 `maybeShot` 共用同一份状态（别两条路各截一张 ✗）
  */
 export async function maybeShotByAsk(uid, bot, hisText, opts = {}) {
+  if (dshDirect()) {
+    log.debug(`[私聊工作] DSH 模式 ⇒ 旧代码按问自动截图已停用（由队长自己截，${uid}）`);
+    return false;
+  }
   try {
     if (!shotOn() || !bot) return false;
     const t = String(hisText ?? '').trim();
@@ -5361,6 +5754,11 @@ function readBrief(uid) {
  *    ⚠️ **绝不 await**：它要跑一两分钟，挡在那里聊天就卡了 ✓（后台跑完自己写盘 ✓）
  */
 async function preRead(uid, bot) {
+  // DSH 自己会读文件，旧预读会抢同一个会话
+  if (dshDirect()) {
+    log.info(`[私聊工作] DSH 模式：跳过旧只读预读（${uid}），由队长直接读文件 ✓`);
+    return;
+  }
   const s = stateOf(uid);
   // ⚠️⚠️ 2026-10-14 修（实测踩到）：这个 `reading` 标记**被打断时不会清** ——
   //    预读是只读 agent、要跑一两分钟，期间一重启它就被杀了，而标记留在盘上 ✗
@@ -5647,10 +6045,72 @@ function workspaceListing(uid) {
     "",
     "⚠️⚠️ 先**对着上面的聊天记录**判断：他这次要改/要做的到底是**哪一个**文件。",
     "🚫 别因为某个文件看起来相关就直接改它 —— 尤其**上一单的项目代码**，这次没提就一个字都别碰 ✗",
-    "⚠️ 真判断不出来（比如三份都像报告）⇒ **先别动手**：在 `要说的话.md` 里写一句",
+    "⚠️ 真判断不出来（比如三份都像报告）⇒ **先别动手**：直接说一句",
     "   「你说的是哪一份：A / B / C？」，让客服去问他 ✓",
     "   （瞎改一份 = 白干 + 耽误他，比你多问一句糟得多 ✗）",
   ].join("\n");
+}
+
+/**
+ * 2026-12-17：写进工作区 `AGENTS.md` 底部的「带时间的文件清单」（每次 ensureWorkspace 现算）。
+ * 目的：DSH 每轮都能看清文件是什么时候收到的/做好的，避免参考到上一单的旧文件。
+ */
+function workspaceFilesBlock(uid) {
+  const pad = (x) => String(x).padStart(2, '0');
+  const abs = (ms) => {
+    if (!ms) return '时间不明';
+    const d = new Date(Number(ms));
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const rel = (mins) =>
+    mins < 0
+      ? ''
+      : mins <= 1
+        ? '刚刚'
+        : mins < 60
+          ? `${mins} 分钟前`
+          : mins < 1440
+            ? `${Math.round(mins / 60)} 小时前`
+            : `${Math.round(mins / 1440)} 天前`;
+  const lines = [
+    '',
+    '## 📎 这个文件夹里现在有什么（带时间，自动刷新 —— 防拿错旧文件）',
+    '（下面是生成这份 AGENTS.md 时现读目录得到的，时间 = 文件收到/做好的本地时间）',
+    '',
+    '### 他发来的（`收到的文件/`）',
+  ];
+  try {
+    const inc = incomingWithTime(uid);
+    if (!inc.length) lines.push('- （还没有）');
+    for (const x of inc) {
+      if (!x.name) {
+        lines.push(`- ${String(x.line ?? '').replace(/^- /, '')}`);
+        continue;
+      }
+      const star = String(x.line ?? '').includes('★') ? ' ★（他这句话提到的）' : '';
+      const r = rel(Number(x.mins));
+      lines.push(`- ${x.name}（收到：${abs(x.at)}${r ? `，${r}` : ''}）${star}`);
+    }
+  } catch {
+    lines.push('- （读取失败）');
+  }
+  lines.push(
+    '',
+    '⚠️ 判断他这次说的是哪份：优先看**时间最近 / 带 ★ / 他这次发的**那份；拿不准就先问，别拿旧文件顶替 ✗',
+    '',
+    '### 你做出来的（`产物/`）',
+  );
+  try {
+    const outs = listOut(uid).sort((a, b) => Number(b.mtime || 0) - Number(a.mtime || 0));
+    if (!outs.length) lines.push('- （还没有）');
+    for (const f of outs) {
+      lines.push(`- ${f.name}（做好：${abs(f.mtime)}，${Math.max(1, Math.round(Number(f.size || 0) / 1024))}KB）`);
+    }
+  } catch {
+    lines.push('- （读取失败）');
+  }
+  lines.push('', '⚠️ 同名/相似的产物以**时间最新的**为准；交付或参考前先核对一遍时间与内容。');
+  return lines.join('\n') + '\n';
 }
 
 function incomingWithTime(uid, said = '') {
@@ -6655,12 +7115,19 @@ export function archiveStaleRecords(uid, atMs) {
 const dualBox = new Map();
 
 /** 取走"这一轮该发的那句话"（没有 ⇒ 空串，调用方照常走自己的生成） */
-export function takeDualText(uid) {
+/** 取走"这一轮该发的那一堆"（文字 + DSH 的模型/思考/用量，思考链卡片要用）；没有 ⇒ null */
+export function takeDualItem(uid) {
   const k = String(uid ?? '');
   const v = dualBox.get(k);
-  if (!v) return '';
+  if (!v) return null;
   dualBox.delete(k);
-  return Date.now() - Number(v.at ?? 0) < 120000 ? String(v.text ?? '') : '';
+  return Date.now() - Number(v.at ?? 0) < 120000 ? v : null;
+}
+
+/** 只要文字（兼容旧调用） */
+export function takeDualText(uid) {
+  const v = takeDualItem(uid);
+  return v ? String(v.text ?? '') : '';
 }
 
 /** 这一轮有没有算好双通道那句（只读、不取走） */
@@ -6784,6 +7251,43 @@ export async function onPrivate(event, segs, bot) {
   //    ⇒ 攒**最近 5 条（30 分钟内）**，补发点名时**全给他**，让模型自己挑线索 ✓
   //    ⚠️ 这里只能用 `segs` 自己拼（`text` 那个变量在本函数**后面**才定义，
   //      提前用会 `Cannot access 'text' before initialization` —— 套件当场抓到过）
+  // 2026-12-17：语音先转文字 —— 旧的 `bot.understandVoice()` 在 handle() 里（晚于 onPrivate），
+  //   现在工作模式由 DSH 在 onPrivate 里直回 ⇒ 必须在这里先转写，否则语音对 DSH 只是 [语音] 占位符。
+  let voiceFailed = false;
+  try {
+    const recSeg = (Array.isArray(segs) ? segs : []).find((x) => x && x.type === 'record');
+    if (recSeg) {
+      let vt = String(recSeg.data?.text ?? '').trim();
+      if (!vt && typeof bot?.call === 'function') {
+        const vmid = String(event?.message_id ?? '').trim();
+        if (vmid) {
+          for (let i = 0; i < 2 && !vt; i++) {
+            try {
+              const r = await bot.call('fetch_ptt_text', {
+                message_id: /^\d+$/.test(vmid) ? Number(vmid) : vmid,
+              });
+              vt = String(r?.text ?? '').trim();
+            } catch {}
+          }
+        }
+      }
+      if (vt) {
+        for (let i = 0; i < segs.length; i++) {
+          if (segs[i]?.type === 'record') segs[i] = { type: 'text', data: { text: vt } };
+        }
+        try {
+          event.message = segs;
+        } catch {}
+        log.info(`[私聊工作] 语音已转文字（${uid}）：「${vt.slice(0, 60)}」`);
+      } else {
+        voiceFailed = true;
+        log.warn(`[私聊工作] 语音转文字失败（${uid}）⇒ 告诉 DSH 听不到、请对方打字`);
+      }
+    }
+  } catch (e) {
+    log.debug(`[私聊工作] 语音处理出错：${e.message}`);
+  }
+
   try {
     const earlyText = (Array.isArray(segs) ? segs : [])
       .filter((x) => x?.type === 'text')
@@ -6858,7 +7362,9 @@ export async function onPrivate(event, segs, bot) {
   //    ⚠️ 超过 24 小时的旧通知不作数（免得主人今早随口一句影响到明天的单）
   try {
     const ownerId = String(config.ownerQQ ?? '').trim();
-    if (ownerId && uid === ownerId) {
+    // 2026-12-17 改：主人号若被 customerOverride / ownerAsCustomer 当客户（比如测谷雨工作号），
+    //    不在这里提前 return —— 要走下面正常的客户流程（双通道 -> DSH 影子/队长）
+    if (ownerId && uid === ownerId && !asCustomer(uid)) {
       const ask = st.ownerAsk;
       const fresh = ask?.uid && Date.now() - Number(ask.at || 0) < 24 * 60 * 60 * 1000;
       const t = fresh ? st.uid[String(ask.uid)] : null;
@@ -7142,7 +7648,7 @@ export async function onPrivate(event, segs, bot) {
           s.rush = now;
           if (was && was > now) {
             const capAt = now + rushMin * 60000;
-            s.etaAt = Math.min(was, capAt);
+            s.etaAt = avoidSleepTime(Math.min(was, capAt));
             log.info(
               `[私聊工作] 他加急了 ⇒ 交付时间往前赶：${new Date(was).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}` +
                 ` → ${waitPhrase(s.etaAt)} ✓`,
@@ -7158,7 +7664,9 @@ export async function onPrivate(event, segs, bot) {
     log.debug(`[私聊工作] 判"他是不是在骂人/加急"出错（不影响聊天）：${e.message}`);
   }
 
-  if (jobs.has(uid) && s.stage === 'running' && (savedN > 0 || had)) {
+  // ⚠️ 2026-12-17：DSH 团队在执行时队长是空闲的，客户的话队长直接看/直接回；
+  //   旧的「插话判 → 起只读子代理看进度/改建议 → 先 hold 她的话」整条路停用（否则会抢答/重复）。
+  if (jobs.has(uid) && s.stage === 'running' && (savedN > 0 || had) && !dshDirect()) {
     // ⚠️⚠️ 2026-10-14 加（用户：「**之前你不是说加了可以打断中途插话的功能吗**」）——
     //    群任务那套有「插话 → 停掉重来」（`looksLikeInterject` + 复用同一个文件夹）；
     //    私聊这边补上：**像插话的就打断重开**（同一个工作区，产物不散）✓
@@ -7337,6 +7845,7 @@ export async function onPrivate(event, segs, bot) {
   //    上次交付一个都没发出去（`sendfail`）⇒ 他这句像是在催 ⇒ **再发一遍** ✓
   //    ⚠️ 关键词快判（不花模型钱）；只认**催文件**的说法，别把闲聊也当催 ✗
   if (
+    !dshDirect() &&
     s.stage === 'sendfail' &&
     text &&
     /(文件|发我|发一下|发过来|传我|还没发|没收到|收到没|好了吗|发了吗|在吗)/.test(text)
@@ -7363,7 +7872,7 @@ export async function onPrivate(event, segs, bot) {
     (x) => x?.type === 'text' && String(x.data?.text ?? '').trim(),
   );
   const maybeRework =
-    (s.stage === 'done' || s.stage === 'waiting') && had && !!text && hasUserText;
+    !dshDirect() && (s.stage === 'done' || s.stage === 'waiting') && had && !!text && hasUserText;
   let isRework = maybeRework;
   if (maybeRework) {
     try {
@@ -7420,9 +7929,9 @@ export async function onPrivate(event, segs, bot) {
   const canJudge = had && text.length >= 2 && (!s.judgeAt || now - s.judgeAt > 20000);
   const canJudgeGo = had && (!s.goAt || now - s.goAt > 3000);
 
-  try {
+  if (!dshDirect()) try {
     if (s.stage === 'done') s.stage = 'intake'; // 上一个活交付完了 → 下一句重新开始
-    if (s.stage === 'confirming' && canJudgeGo) {
+    if (s.stage === 'confirming' && canJudgeGo && !jobs.has(uid)) {
       s.goAt = now;
       // ⚠️ 2026-10-16：把她自己刚说的那句也带进去判（她自己说"动手了" ⇒ 他"好"就是同意 ✓）
       const go = await judgeGo(
@@ -7435,7 +7944,7 @@ export async function onPrivate(event, segs, bot) {
         // ⚠️⚠️ 估的是**真人做这个活要多久**（用户明确要求：不是 agent 要多久）
         const mins = await estimateEtaMin(s);
         s.etaMinutes = mins;
-        s.etaAt = now + jitterMs(mins, uid);
+        s.etaAt = avoidSleepTime(now + jitterMs(mins, uid));
         s.stage = 'running';
         s.agreedAt = now;
         // ⚠️⚠️⚠️ 2026-10-21 加（用户：「**做完了再加一个实际做的时间就行**」）——
@@ -7452,7 +7961,7 @@ export async function onPrivate(event, segs, bot) {
         s.stage = 'intake';
         save();
       }
-    } else if (s.stage === 'intake' && canJudge) {
+    } else if (s.stage === 'intake' && canJudge && !jobs.has(uid)) {
       s.judgeAt = now;
       const ready = await judgeReady(s, listIncoming(uid));
       if (ready) {
@@ -7482,8 +7991,124 @@ export async function onPrivate(event, segs, bot) {
         // ⚠️ `QQBOT_DUAL_CHAT=off` 是**给套件用的隔离开关**（回归不能真去连 DSH，
         //    一次就是十几秒 ⇒ 套件会挂半天）：生产不设它 ✓
         if (W().shadow?.enable !== false && process.env.QQBOT_DUAL_CHAT !== 'off') {
-          const st = String(s.lastCustSay ?? '').trim();
+          // ⚠️ 2026-12-17 修（用户：「为什么又发一遍行收到了」）——
+          //   ① 只带文件/图片、没有新文字的消息，`text` 里只有 `[文件:xxx]` / `[图片]` 占位符 ⇒ 去掉占位符后为空 ⇒ 不回话；
+          //   ② QQ 引用（reply 段）在 extractText 里只有 `[引用#id]` ⇒ 这里调 bot.fetchQuoted() 拿原文；
+          //      被引用的消息带文件就顺手存进 `收到的文件/`（取不到就只给文件名），带图只提示看不到图；
+          //   ③ 引用的原文/文件拼在这轮给 DSH 的那句话后面（DSH 自己没法调 get_msg）。
+          // 留个来信时间，节奏闸要用
+          try { s.lastInAt = Date.now(); save(); } catch {}
+          let st = '';
+          try {
+            const { stripPlaceholders, isStickerSeg } = await import('./message.js');
+            let base = String(text ?? '').replace(/\[引用#[^\]]*\]/g, '').trim();
+            base = stripPlaceholders(base).trim();
+            if (voiceFailed) {
+              base = [base, '【他刚发来一条语音，但转文字失败、你听不到内容 —— 别装听见了，跟他说一声让他打字】']
+                .filter(Boolean)
+                .join('\n');
+            }
+            // 纯文件也让 DSH 直接看并回话（图片/表情仍不回）
+            if (dshDirect()) {
+              try {
+                const curSegs0 = Array.isArray(segs) ? segs : [];
+                const fNames0 = curSegs0
+                  .filter((x) => x && (x.type === 'file' || /_file$/.test(String(x.type ?? ''))))
+                  .map((x) => String(x.data?.name ?? x.data?.file_name ?? x.data?.file ?? '文件'))
+                  .filter(Boolean);
+                if (!base && fNames0.length) base = `客户发来了文件：${fNames0.join('、')}（已存到 收到的文件/）`;
+              } catch {}
+            }
+            // 只有本来就有文字（或正在引用/转发）时才附带附件提示 —— 纯图片/纯文件消息保持不回话
+            if (base) {
+              try {
+                const curSegs = Array.isArray(segs) ? segs : [];
+                const fNames = curSegs
+                  .filter((x) => x && (x.type === 'file' || /_file$/.test(String(x.type ?? ''))))
+                  .map((x) => String(x.data?.name ?? x.data?.file_name ?? x.data?.file ?? '文件'))
+                  .filter(Boolean);
+                if (fNames.length) {
+                  base += `\n【他这条消息带了文件：${fNames.join('、')}（已存到 收到的文件/，带时间的清单见 AGENTS.md）】`;
+                }
+                const imgs = curSegs.filter((x) => x && x.type === 'image');
+                if (imgs.length) {
+                  let stickers = 0;
+                  for (const im of imgs) {
+                    try {
+                      if (isStickerSeg(im)) stickers++;
+                    } catch {}
+                  }
+                  if (imgs.length > stickers) {
+                    base += '\n【他这条消息还带了图片 —— 你聊天里看不到图；需要的话让他用文字说重点，或看 文件概要.md 的预读】';
+                  }
+                  if (stickers > 0) base += '\n【他发了个表情包/贴纸】';
+                }
+              } catch {}
+            }
+            const repSeg = (Array.isArray(segs) ? segs : []).find((x) => x && x.type === 'reply' && x.data?.id);
+            let qNote = '';
+            if (repSeg && typeof bot?.fetchQuoted === 'function') {
+              try {
+                const q = await bot.fetchQuoted(event);
+                if (q) {
+                  const who = q.fromBot ? '你自己之前说的话' : ` ${q.name} 说的`;
+                  const parts = [`【他这条是在引用回复】被引用的是${who}：「${String(q.text ?? '').slice(0, 300)}」`];
+                  if (Array.isArray(q.files) && q.files.length) {
+                    const names = [];
+                    try {
+                      const sv = await saveIncoming(
+                        bot,
+                        event,
+                        q.files.map((f) => ({ type: 'file', data: f })),
+                        uid,
+                      );
+                      for (const x of sv?.saved ?? []) names.push(String(x.name));
+                    } catch {}
+                    if (!names.length) {
+                      for (const f of q.files) {
+                        names.push(String(f?.name ?? f?.file ?? f?.filename ?? f?.file_name ?? '文件'));
+                      }
+                    }
+                    const savedOk = names.some((n) => existsSync(join(incomingDir(uid), n)));
+                    parts.push(
+                      `被引用的消息带了文件：${names.join('、')}${savedOk ? '（已存到 收到的文件/，可以直接看）' : '（文件没取下来、只能看到名字；要看内容就让客户重新发一遍）'}`,
+                    );
+                  }
+                  if (Array.isArray(q.images) && q.images.length) {
+                    parts.push('被引用的消息里还有图片（你看不到图；需要的话让客户重发或说明一下）');
+                  }
+                  qNote = parts.join('\n');
+                  log.info(`[私聊工作] 引用回复（${uid}）：${q.name}：${String(q.text ?? '').slice(0, 50)}${q.files?.length ? `｜带文件 ${q.files.length} 个` : ''}`);
+                }
+              } catch {}
+            }
+            // 合并转发：把里面的内容展开一起给 DSH（不然只有一个 [合并转发] 占位符）
+            let fNote = '';
+            try {
+              const fwdSeg = (Array.isArray(segs) ? segs : []).some((x) => x && (x.type === 'forward' || x.type === 'node'));
+              if (fwdSeg && typeof bot?.expandForwards === 'function') {
+                let ft = '';
+                try {
+                  ft = await bot.expandForwards(event);
+                } catch {}
+                base = base.replace(/\[(?:合并转发|转发消息|转发节点)\]/g, '').trim();
+                fNote = ft ? `【他发来的合并转发内容】\n${String(ft).slice(0, 2000)}` : '【他发来了一条合并转发，但内容没取到】';
+                if (ft) log.info(`[私聊工作] 合并转发已展开（${uid}）：${String(ft).length} 字`);
+              }
+            } catch {}
+            st = [base, qNote, fNote].filter(Boolean).join('\n\n').slice(0, 3000);
+          } catch {}
+          let manualPending = [];
           if (st) {
+            // 2026-12-17：人自己用 QQ 客户端帮 bot 回过的话，也要让 DSH 知道（不然它会不知道已回而自相矛盾）
+            try {
+              manualPending = peekManualSelfSays(uid);
+              const manual = manualPending;
+              if (manual.length) {
+                st = `【补充】你刚才自己用 QQ 客户端手动发给客户的话（客户已经看到，不用重复发）：\n` +
+                  manual.map((x) => `- ${x}`).join('\n') + `\n\n${st}`;
+              }
+            } catch {}
             let r = null;
             try {
               const m = await import('./dual-chat.js');
@@ -7491,11 +8116,14 @@ export async function onPrivate(event, segs, bot) {
                 key: `私聊${uid}`,
                 cwd: dirFor(uid),
                 text: st,
-                timeoutMs: Math.max(15000, nz(W().shadow?.timeoutMs, 90000)),
+                // 节奏闸会让 DSH 在单轮里等待，90 秒不够用
+                timeoutMs: Math.max(12 * 60 * 1000, nz(W().shadow?.timeoutMs, 90000)),
               });
             } catch (e) {
               log.debug(`[双通道] 起不来（这一轮 bot 自己回）：${e.message}`);
             }
+            // 只有 dualSay 明确成功（手工人话确实随本轮进了 DSH）才标 told；失败/被抢占保留，下一轮还带
+            try { if (r?.ok) markManualSelfSaysTold(uid, manualPending); } catch {}
             // ⚠️ 两份：`flat` **保留分段**（要发出去的），`one` 压成一行（写日志用）
             const flat = (x) => String(x ?? '').replace(/\r/g, '').trim();
             const one = (x) => flat(x).replace(/\s+/g, ' ');
@@ -7522,19 +8150,73 @@ export async function onPrivate(event, segs, bot) {
               const head =
                 r.mode === 'bot-own'
                   ? '⚠️ **agent 这轮没说话 ⇒ bot 自己回**'
-                  : r.mode === 'raw'
-                    ? '（润色没出来，用原话）'
-                    : '润色后';
-              // ⚠️ 存**保留分段**的那份（要发出去）
-              dualBox.set(String(uid), { at: Date.now(), text: flat(r.reply) });
-              log.info(
-                `${tag}⇒ agent：${one(r.agentReply).slice(0, 200)}` +
-                  `｜${head}：${one(r.reply).slice(0, 200)}` +
-                  `（共 ${r.ms}ms｜agent ${r.agentMs ?? '?'}ms${r.costTag ?? ''}）`,
-              );
+                  : r.mode === 'direct'
+                    ? '（DSH 原话直发，不润色）'
+                    : r.mode === 'raw'
+                      ? '（原话直发）'
+                      : '润色后';
+              // ⚠️ 2026-12-17：队长可能已经用 qq_send kind=text 发过一句同样的话/前缀 ⇒ 去掉重复部分，避免发两遍
+              let outText = flat(r.reply);
+              try {
+                const rec = (Array.isArray(s.agentSentTexts) ? s.agentSentTexts : []).filter((x) => x && Date.now() - Number(x.at || 0) < 180000);
+                for (const x of rec) {
+                  const sent = String(x.text ?? '').trim();
+                  const cur = outText.trim();
+                  if (!sent || !cur) continue;
+                  if (cur === sent) { outText = ''; break; }
+                  if (cur.startsWith(sent) && sent.length >= 4) { outText = cur.slice(sent.length).trim(); continue; }
+                  if (sent.startsWith(cur) && cur.length >= 4) { outText = ''; break; }
+                }
+              } catch {}
+              // 发出去之前最后扫一遍，别让内部词漏给客户
+              try {
+                const hg = humanizeOut(outText);
+                if (hg.hit) {
+                  log.warn(
+                    `[私聊工作] 真人化兜底：DSH 回复命中内部词（${hg.hits.join('、')}）⇒ ${hg.action === 'fallback' ? '自然短句兜底' : hg.action === 'off' ? '已关闭（原样放行）' : '最小口语改写'}` +
+                      `（${outText.length} 字 → ${hg.text.length} 字；原文已留档 logs/dual-chat.jsonl）`,
+                  );
+                  try {
+                    appendFileSync(
+                      join(ROOT, 'logs', 'humanize-guard.ndjson'),
+                      JSON.stringify({ at: new Date().toISOString(), uid, hits: hg.hits, action: hg.action, orig: flat(outText).slice(0, 600), out: flat(hg.text).slice(0, 600) }) + '\n',
+                      'utf8',
+                    );
+                  } catch {}
+                  outText = hg.text;
+                }
+              } catch (e) {
+                // 兜底自身出错也不能把内部词原样放出去：退回一句自然短句
+                try {
+                  log.warn(`[私聊工作] 真人化兜底出错（改用自然短句）：${e.message}`);
+                  outText = '我再看一眼，没问题就发你';
+                } catch {}
+              }
+              try { outText = humanStylePolish(outText); } catch {}
+              if (outText) {
+                dualBox.set(String(uid), {
+                  at: Date.now(),
+                  text: outText,
+                  agentText: flat(r.agentReply),
+                  model: String(r.model ?? ''),
+                  thinking: String(r.thinking ?? ''),
+                  usage: r.usage ?? null,
+                  ms: Number(r.ms ?? 0) || 0,
+                  cust: one(st).slice(0, 400),
+                });
+                log.info(
+                  `${tag}⇒ agent：${one(r.agentReply).slice(0, 200)}` +
+                    `｜${head}：${one(outText).slice(0, 200)}` +
+                    `（共 ${r.ms}ms｜agent ${r.agentMs ?? '?'}ms${r.costTag ?? ''}）`,
+                );
+              } else {
+                log.info(`[私聊工作] 队长已用 qq_send 发过这句 ⇒ 双通道不重复发（${uid}）`);
+              }
+            } else if (r?.preempted) {
+              log.info(`${tag}⇒ 新消息到达，上一条回复已被打断并合并（这条不单独回）｜${one(r?.why)}`);
             } else {
               log.info(
-                `${tag}⇒ 哪一半都没成，这一轮 bot 自己回（${one(r?.why) || '空回复'}，` +
+                `${tag}⇒ DSH 没说话，这条不回（bot 侧回话已关）：${one(r?.why) || '空回复'}，` +
                   `${r?.ms ?? 0}ms${r?.costTag ?? ''}）`,
               );
             }
@@ -7808,7 +8490,7 @@ function deliverEtaAt(s, now = Date.now()) {
   } else {
     wait = Math.round(spent);
   }
-  return { etaAt: now + wait, spent, wait, factor: spent ? wait / spent : 0, capped };
+  return { etaAt: avoidSleepTime(now + wait), spent, wait, factor: spent ? wait / spent : 0, capped };
 }
 
 /** 正在跑的私聊活：`uid → kill()`（和群任务那个"只跑一个"分开，互不挡） */
@@ -7823,8 +8505,15 @@ export function __setRunner(fn) {
 }
 async function runAgentOnce(prompt, hooks) {
   if (runImpl) return runImpl(prompt, hooks);
-  const ab = await import('./agent-bridge.js');
-  return ab.runTask(prompt, hooks);
+  // ⚠️ 2026-12-17 改（用户：「直接使用智能体团队 (AgentTeams) 插件来接单」）：
+  //   默认走 `agent-teams-job.js`（DSH 0.3 的「工作团队」会话 + AgentTeams 插件）；
+  //   想退回旧的 0.1.5 headless 执行器设 `QQBOT_WORK_ENGINE=headless` ✓
+  if (String(process.env.QQBOT_WORK_ENGINE ?? '').trim() === 'headless') {
+    const ab = await import('./agent-bridge.js');
+    return ab.runTask(prompt, hooks);
+  }
+  const tm = await import('./agent-teams-job.js');
+  return tm.runTeamsJob(prompt, hooks);
 }
 
 /**
@@ -7863,6 +8552,7 @@ async function retrySend(uid, bot) {
   }
   log.info(`[私聊工作] 他在催 ⇒ 把上次没发出去的重发一遍：${list.map((x) => x.name).join("、")}`);
   let sent = 0;
+  const doneSet = new Set();
   for (const f of list) {
     for (const wait of [0, 3000]) {
       if (wait) await new Promise((rr) => setTimeout(rr, wait));
@@ -7877,17 +8567,24 @@ async function retrySend(uid, bot) {
           // ⚠️ 2026-10-16：记一笔指纹（协议端会把这条**自己发的**消息回显成"对方发来的"，见 `Bot#isOwnEcho`）
           bot.noteSentFile?.(uid, f.name, f.size);
           sent++;
+          doneSet.add(String(f.name));
           break;
         }
       } catch (e) { log.warn(`[私聊工作] 重发「${f.name}」出错：${e.message}`); }
     }
   }
-  if (sent) {
+  // 只把真正发成功的从 pendingSend 里去掉；部分成功 ≠ 全清（失败的还欠着，继续等催）
+  s.pendingSend = want.filter((n) => !doneSet.has(String(n)));
+  if (sent && !s.pendingSend.length) {
     s.stage = 'done';
-    s.pendingSend = [];
     save();
     log.info(`[私聊工作] 重发成功 ${sent}/${list.length}`);
+  } else if (sent) {
+    s.stage = 'sendfail';
+    save();
+    log.warn(`[私聊工作] 重发只成功 ${sent}/${list.length} ⇒ 还剩 ${s.pendingSend.length} 个欠着：${s.pendingSend.join('、')}`);
   } else {
+    save();
     log.warn("[私聊工作] 重发还是没成功 —— 再等等");
   }
 }
@@ -8274,6 +8971,8 @@ async function startJob(uid, bot) {
   }
   // ⚠️ 2026-10-15 加（用户：「多单并发先设为 5」）——
   //    同时在跑的 agent 到上限了 ⇒ **先排队**（不丢单），等有位置自动开始 ✓
+  // ⚠️ 2026-12-17 修 TDZ：原来 `const s = stateOf(uid)` 写在下面，并发满分支先用了 s ⇒ ReferenceError
+  const s = stateOf(uid);
   const maxConc = Math.max(1, nz(W().maxConcurrent, 5));
   if (jobs.size >= maxConc) {
     s.queued = true;
@@ -8282,7 +8981,6 @@ async function startJob(uid, bot) {
     log.warn(`[私聊工作] 手上已经有 ${jobs.size} 个在跑（上限 ${maxConc}）⇒ ${uid} 这单**先排队**`);
     return;
   }
-  const s = stateOf(uid);
   const dir = ensureWorkspace(uid, s.name ?? '');
   // ⚠️⚠️ 2026-10-16 加（用户拍的板，原话）：
   //    「**不是直接不管前面的，要告诉 agent 这是聊天记录，让它自己总结出哪些是要求**，
@@ -8371,7 +9069,7 @@ async function startJob(uid, bot) {
       (String(s?.lastCustSay ?? '').trim()
         ? `他最近说的：「${String(s.lastCustSay).trim().slice(0, 300)}」`
         : '⚠️ **没抓到他最近的文字要求** ⇒ 先读工作区里的 `对话记录.md` / 他说过的话，' +
-          '搞清楚这次要做什么再动手；实在看不出就**在 `要说的话.md` 里问一句**，🚫 别自己猜 ✗'),
+          '搞清楚这次要做什么再动手；实在看不出就**在回复里问一句**，🚫 别自己猜 ✗'),
     // ⚠️ 2026-10-19 加：**她自己跟他说过的话**也是判断线索
     //    （现场：她说「封面就那三行：课题名、丰川祥子、114514」—— 这句正是对文件的关键线索）
     s.myLastSay?.text
@@ -8403,7 +9101,7 @@ async function startJob(uid, bot) {
     '',
     '## 做完放哪',
     '',
-    '做出来的东西放 `产物/` 的根下。做完在 `要说的话.md` 里追加一行（对方会看到那句）。',
+    '做出来的东西放 `产物/` 的根下。做完**不用写 `要说的话.md`** —— 队长直接看项目/回复里说一句即可。',
  // ⚠️ 2026-10-20 定：「发出的产物最好不要是 .md，要么直接转为 word 文档」
     '⚠️ 文字类的东西（答案 / 报告 / 清单）**做成 `.docx`**，🚫 别只给 `.md`（他打不开）✓',
     '   只有 md 的话：`python tools/md2docx.py 产物/xxx.md` 一行就转好 ✓',
@@ -8442,6 +9140,7 @@ async function startJob(uid, bot) {
       String(s.need ?? '').trim().split('\n').filter(Boolean).slice(-3).join(' / ') ||
       '(他没说清要做什么)'
     ).slice(-160);
+    s.taskTitle = String(taskText).slice(0, 160);
     // ⚠️⚠️⚠️ 2026-10-20 修（用户：「**之前都可以合成一个卡片，为什么现在不行**」）——
     //    原来复用的**只有** `s.readHistId`（= 预读那条）⇒
     //    这个号没发文件、没预读 ⇒ `readHistId` 是空的 ⇒ **每开一次就跑一条新卡片** ✗
@@ -8502,6 +9201,12 @@ async function startJob(uid, bot) {
   //    **本轮开跑时刻**：只用来累计"agent 真在跑"的时长（见 `finally` 那段）✓
   //    ⚠️ 和 `outBaseAt`（产物基线的分界）不是一回事，别混 ✓
   const roundT0 = Date.now();
+  // 2026-12-17：起活了 ⇒ 面板/本机任务显示"在做"；之后状态由队长用 qq_work 填
+  s.stage = 'running';
+  s.jobStartedAt = roundT0;
+  s.doneAt = 0;
+  s.agentNote = '团队制作中';
+  save();
   try {
     // ⚠️ 2026-10-19：真起上手了 ⇒ 把"没起成"的记号清掉（提示词就不会再提醒她了）✓
     if (s.jobFailWhy) {
@@ -8511,6 +9216,9 @@ async function startJob(uid, bot) {
     const { promise, kill: k } = await runAgentOnce(prompt, {
       cwd: dir,
       rawPrompt: true,
+      taskTitle: String(s.taskTitle || ''),
+      uid: String(uid),
+      custName: String(s.name || '私聊'),
       // ⚠️ 分好友设置：这个人可以有自己的超时（复杂的活给他更长）
       timeoutMs: Math.max(
         60000,
@@ -8595,6 +9303,15 @@ async function startJob(uid, bot) {
   if (res && !res.killed && Number(res.code) !== 0) {
     const fails = Number(s2.crashRounds || 0) + 1;
     s2.crashRounds = fails;
+    // 崩溃静默重试设上限：连续 4 次失败就停手、标 sendfail、通知主人接管（原来无限循环每轮灌整份开工 prompt）
+    if (fails > 3) {
+      s2.resumeStop = true;
+      s2.stage = 'sendfail';
+      save();
+      log.warn(`[私聊工作] 这轮连续崩了 ${fails} 次（exit=${res.code}）⇒ 停止自动重试，等人工接管：${uid}`);
+      await tellOwnerToTakeOver(uid, bot, fails).catch(() => {});
+      return;
+    }
     s2.stage = 'running';
     s2.continueHint = `上一轮进程崩了（exit=${res.code}），**接着把这件事做完**，别重头来`;
     // ⚠️ 幽灵定时器一起清掉（不然界面上还挂着"还有 X 小时自动发送"✗）
@@ -8606,6 +9323,7 @@ async function startJob(uid, bot) {
     );
     const backoff = [1000, 3000, 10000, 30000, 60000][Math.min(fails - 1, 4)];
     setTimeout(() => {
+      if (s2.resumeStop) return;
       void startJob(uid, bot).catch((e) => log.warn(`[私聊工作] 重试起活失败：${e.message}`));
     }, backoff).unref?.();
     return; // ← 关键：**不进"待交付"**
@@ -8627,7 +9345,7 @@ async function startJob(uid, bot) {
         const body = readFileSync(todoFile, "utf8");
         const left = (body.match(/^\s*[-*]\s*\[\s*\]\s*(.+)$/gm) || []).map((l) => l.replace(/^\s*[-*]\s*\[\s*\]\s*/, "").trim());
         const rounds = Number(s2.selfCheckRounds || 0);
-        if (left.length && rounds < 2) {
+        if (left.length && rounds < 2 && !dshDirect()) {
           s2.selfCheckRounds = rounds + 1;
           s2.continueHint = `上一轮完了，但清单上还有 ${left.length} 条没打勾：${left.slice(0, 3).join(" / ")} —— **接着把这几条做完**`;
           // ⚠️⚠️ 2026-10-16 修：这里原来把 `stage` 改回 "intake" ——
@@ -9022,6 +9740,8 @@ export function __orderTools(list) {
 
 async function deliverInner(uid, bot, pick = null) {
   const s = stateOf(uid);
+  const wasStage = String(s.stage ?? '');
+  const wasJobRunning = jobs.has(uid);
   const allRaw = listOut(uid);
   // ⚠️⚠️⚠️ 2026-10-21 加（用户：「**不要发这种改动说明，一般人都是直接在聊天框告诉对面
   //    自己改了什么，不可能还专门写个文档告诉你**」）——
@@ -9075,6 +9795,14 @@ async function deliverInner(uid, bot, pick = null) {
       if (!fresh.length) {
         log.info('[私聊工作] 本轮产物里没有新增/改过的文件 ⇒ 这轮不发文件（不再回落到全发）✓');
       }
+    } else if (Number(s.sentAt) > 0) {
+      // 2026-12-17：队长直接接单干活（没走 startJob ⇒ outBase 为空）时，用「上次交付时间」当分界：
+      //   只发那之后新出现/改过的产物，既不会带旧文件，也能把新的单文件 exe 交付出去
+      const since = Number(s.sentAt) + 1000;
+      list = all.filter((f) => Number(f.mtime || 0) > since);
+      log.info(
+        `[私聊工作] outBase 为空 ⇒ 按上次交付时间之后新改的算这一轮：${list.length}/${all.length} 个 ✓`,
+      );
     } else {
       log.warn(
         '[私聊工作] 没有本单开跑快照（outBase 为空）⇒ **不做全量交付**' +
@@ -9118,6 +9846,7 @@ async function deliverInner(uid, bot, pick = null) {
   const maxMB = Math.max(1, nz(W().maxSendMB, 4096));
   let files = list.filter((f) => f.size <= maxMB * 1024 * 1024);
   const tooBig = list.length - files.length;
+  const tooBigNames = list.filter((f) => !(f.size <= maxMB * 1024 * 1024)).map((f) => String(f.name ?? '')).filter(Boolean);
 
  // ⚠️⚠️ 2026-10-18 定（原话）：「这个应该只是给 bot 用来回答客户问题的**知识库**，
   //    因为对面只是用来交作业的学生，不用那么认真地写个说明书，
@@ -9576,14 +10305,16 @@ async function deliverInner(uid, bot, pick = null) {
   //    ⇒ 一个都没发出去 ⇒ **别标 done**，进 `sendfail` 并记住"要发的就是这几个"；
   //      他下一句来催，`onPrivate` 会照着这份清单**再发一次** ✓
   if (!sent && list.length) {
-    s.stage = 'sendfail';
+    if (!wasJobRunning && !jobs.has(uid)) s.stage = 'sendfail';
     s.pendingSend = files.map((f) => f.name);
     save();
     log.warn(`[私聊工作] 一个都没发出去 ⇒ 挂着等催（要发的是：${s.pendingSend.join("、")}）`);
     return { sent: 0, total: list.length, tooBig, retry: true };
   }
-  s.stage = 'done';
-  s.sentAt = Date.now();
+  // 进来时还在跑（返工/新消息已把 stage 置回 running）或 jobs 里还有这一单 ⇒ 不许把 stage 覆盖成 done
+  const stillRunning = wasJobRunning || jobs.has(uid) || wasStage === 'running' || String(s.stage ?? '') === 'running';
+  if (!stillRunning && sent > 0) s.stage = 'done';
+  if (sent > 0) s.sentAt = Date.now();
   s.sentCount = sent;
   s.tooBig = tooBig;
   // ⚠️⚠️⚠️ 2026-10-19 加（用户：「**如果问 bot 为什么只发出来了文档和图片，
@@ -9599,12 +10330,12 @@ async function deliverInner(uid, bot, pick = null) {
       at: Date.now(),
       sent: sentNames.slice(0, 10),
       failed: failed.slice(0, 10),
-      tooBig: (Array.isArray(tooBig) ? tooBig : []).slice(0, 10),
+      tooBig: tooBigNames.slice(0, 10),
     };
     log.info(
       `[私聊工作] 这一轮交付记下了：发出 ${sentNames.length} 个「${sentNames.slice(0, 4).join('、')}」` +
         `${failed.length ? `｜没发出去 ${failed.length} 个` : ''}` +
-        `${(Array.isArray(tooBig) && tooBig.length ? `｜太大发不了 ${tooBig.length} 个` : '')}`,
+        `${(tooBigNames.length ? `｜太大发不了 ${tooBigNames.length} 个` : '')}`,
     );
   } catch {}
   // ⚠️⚠️ 2026-10-16：**把产物自带的那份说明存下来** —— 他收到东西之后回来问"怎么用"时，
@@ -9625,9 +10356,11 @@ async function deliverInner(uid, bot, pick = null) {
   //    而**上一轮那个"到点交付"恰好同时跑完** ⇒ 把刚记的基线清成 `''` ⇒
   //    这一轮交付时命中「没有本单开跑快照 ⇒ 不做全量交付」⇒
   //    **他刚让改的那份永远不发** ✗✗（日志：基线刚记上，下一行就"outBase 为空"）
-  if (sent > 0 && s.stage !== 'running') {
+  if (sent > 0 && !stillRunning && s.stage !== 'running') {
     s.outBase = '';
     save();
+  } else if (stillRunning) {
+    log.info(`[私聊工作] 这一单还在跑 ⇒ **不改 stage、不清产物基线**（返工刚记的新基线保住）`);
   } else if (sent === 0) {
     // ⚠️ 2026-10-19 再加一条：**一个文件都没发出去 ⇒ 基线留着** ——
     //    语义和 `sendfail` 那支一样：东西还在他那边等着，下一轮（返工 / 到点 / 催）
@@ -10070,6 +10803,167 @@ export function scrubOutbound(text) {
   return s;
 }
 
+// 外发前的最后一道过滤：内部词改成口语，正常的 3D 模型之类别误伤。
+// 兜底开关：QQBOT_HUMAN_GUARD=0 或 privateWork.shadow.humanGuard=false
+const HUMAN_WORD_SRC = '人工智能|智能体团队|智能体|审计|复审|复核|验收|测试|工作团队|团队|\\bAI\\b|提示词|工作流|自动化流程|代码仓库|\\bDSH\\b|\\bagents?\\b';
+const HUMAN_NORMAL_MODEL_RE = /3[Dd]\s*模型|三维\s*模型|建模|模型库|模型文件|模型素材|模型贴图|模型图|车模型|飞机模型|建筑模型|数据模型|实体模型|概念模型|人物模型|游戏模型|角色模型|场景模型/;
+const HUMAN_FALLBACK_LINES = {
+  sent: ['发你了，你看看行不', '弄好发你了，你看看', '发你了，有问题再说', '发你了，打开看看行不行', '给你发过去了，你瞅一眼'],
+  done: ['弄好了，等下就发你', '快弄完了，弄好就发你', '好了，我再看一眼就发你', '快好了，等会儿发你', '差不多了，马上发你'],
+  busy: ['我再看一眼，没问题就发你', '快弄完了，好了就发你', '我再检查一遍，马上发你', '稍等会儿，我弄好就发你', '我还在弄，弄好就喊你'],
+};
+// 客服套话单独处理：里面可能带 AI 字样，先清掉再走内部词替换
+const HUMAN_CLICHE_RE = /作为(?:一个)?\s*(?:AI助手|智能助手|人工智能|语言模型|AI)|很高兴为您服务|请问还有什么(?:可以|能)?帮(?:您|你)|(?:已经|已)为您|为您(?:生成|处理|修改|发送|服务|解答)|感谢您的(?:耐心)?等待|感谢您的理解|如有(?:任何)?问题.{0,10}随时联系|我理解您的感受/gi;
+export function humanClicheHit(s) {
+  HUMAN_CLICHE_RE.lastIndex = 0;
+  return HUMAN_CLICHE_RE.test(String(s ?? ''));
+}
+function humanCleanCliche(s) {
+  return String(s ?? '')
+    .replace(/作为(?:一个)?\s*(?:AI助手|智能助手|人工智能|语言模型|AI)[，,\s]*/gi, '')
+    .replace(/很高兴为您服务[，。！!\s]*/g, '')
+    .replace(/(?:已经|已)为您/g, '')
+    .replace(/为您(?=生成|处理|修改|发送|服务|解答)/g, '')
+    .replace(/感谢您的(?:耐心)?等待[，。！!；;\s]*/g, '')
+    .replace(/感谢您的理解[，。！!；;\s]*/g, '')
+    .replace(/请问还有什么(?:可以|能)?帮(?:您|你)[^。！!\n]*[。！!]?/g, '')
+    .replace(/如有(?:任何)?问题.{0,10}随时联系我?[。！!]?/g, '')
+    .replace(/我理解您的感受[，。！!；;\s]*/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/^[，,、；;\s]+|[，,、；;\s]+$/g, '')
+    .trim();
+}
+// 去掉书面痕迹：markdown 星号/井号、分号、句尾句号
+export function humanStylePolish(text) {
+  return String(text ?? '')
+    .replace(/\*\*/g, '')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/[ \t]*；[ \t]*/g, '，')
+    .replace(/。([ \t]*(?:\r?\n|$))/g, '$1')
+    .trim();
+}
+// 发图片/文件前查一下做了多久：新单 8 分钟、改旧单 3 分钟、预览图 90 秒。
+// 没有时间起点的旧数据不拦。
+export function workPaceInfo(uid, kind = 'file', now = Date.now()) {
+  try {
+    if (!dshDirect()) return { mode: '', startedAt: 0, minMs: 0, elapsedMs: 0, remainMs: 0 };
+    const s = stateOf(String(uid ?? ''));
+    const envNum = (k, d) => {
+      const v = Number(process.env[k]);
+      return Number.isFinite(v) && v >= 0 ? v : d;
+    };
+    const newMs = envNum('QQBOT_PACE_NEW_MIN', 8) * 60 * 1000;
+    const revMs = envNum('QQBOT_PACE_REV_MIN', 3) * 60 * 1000;
+    const prevMs = envNum('QQBOT_PACE_PREVIEW_SEC', 90) * 1000;
+    let mode = 'revision';
+    let startedAt = 0;
+    let minMs = kind === 'image' ? prevMs : revMs;
+    if (s.stage === 'running') {
+      if (s.workRound === 'revision') {
+        mode = 'revision';
+        minMs = kind === 'image' ? prevMs : revMs;
+        startedAt = Number(s.jobStartedAt) || Number(s.lastInAt) || 0;
+      } else {
+        mode = 'new';
+        minMs = newMs;
+        startedAt = Number(s.jobStartedAt) || Number(s.lastInAt) || Number(s.stageAt) || 0;
+      }
+    } else {
+      mode = 'revision';
+      startedAt = Number(s.lastInAt) || 0;
+      if (!startedAt) return { mode: '', startedAt: 0, minMs: 0, elapsedMs: 0, remainMs: 0 };
+    }
+    if (!startedAt) return { mode, startedAt: 0, minMs, elapsedMs: 0, remainMs: 0 };
+    const elapsedMs = Math.max(0, now - startedAt);
+    return { mode, startedAt, minMs, elapsedMs, remainMs: Math.max(0, minMs - elapsedMs) };
+  } catch {
+    return { mode: '', startedAt: 0, minMs: 0, elapsedMs: 0, remainMs: 0 };
+  }
+}
+let humanFallbackIdx = 0;
+// 只认 AI 语境的「模型」，3D 模型/建模这些不算
+export function humanModelHit(s) {
+  const t = String(s ?? '');
+  if (!/模型/.test(t)) return false;
+  // 先把正常词剔掉，免得「大模型 + 3D 模型」整句被放过
+  const stripped = t.replace(new RegExp(HUMAN_NORMAL_MODEL_RE.source, 'g'), ' ');
+  return /模型/.test(stripped);
+}
+/** 命中的内部词（给告警用） */
+export function humanInternalHits(s) {
+  const t = String(s ?? '');
+  const out = new Set();
+  for (const m of t.match(new RegExp(HUMAN_WORD_SRC, 'gi')) || []) {
+    out.add(/^agents?$/i.test(m) ? 'Agent' : /^dsh$/i.test(m) ? 'DSH' : m);
+  }
+  if (humanModelHit(t)) out.add('模型');
+  return [...out];
+}
+function humanPickFallback(orig) {
+  const o = String(orig ?? '');
+  let kind = 'busy';
+  if (/发你了|发过去|发给你|发你|已发/.test(o)) kind = 'sent';
+  else if (/弄好|做好了|搞定|完成了|好了|完事/.test(o)) kind = 'done';
+  const arr = HUMAN_FALLBACK_LINES[kind];
+  return arr[humanFallbackIdx++ % arr.length];
+}
+/**
+ * 把一条要给客户看的 DSH 回复过一遍「只说人话」兜底。
+ * @returns {{text:string, hit:boolean, changed:boolean, action:'rewrite'|'fallback'|'off'|'empty'|'', raw:string, hits:string[]}}
+ */
+export function humanizeOut(text) {
+  const raw = String(text ?? '');
+  if (!raw.trim()) return { text: raw, hit: false, changed: false, action: 'empty', raw, hits: [] };
+  const hits = humanInternalHits(raw);
+  const cliche = humanClicheHit(raw);
+  if (!hits.length && !cliche) return { text: raw, hit: false, changed: false, action: '', raw, hits: [] };
+  const allHits = cliche && !hits.includes('客服腔') ? [...hits, '客服腔'] : hits;
+  let guardOn = true;
+  try { if (String(process.env.QQBOT_HUMAN_GUARD ?? '') === '0') guardOn = false; } catch {}
+  try { if (W()?.shadow?.humanGuard === false) guardOn = false; } catch {}
+  if (!guardOn) return { text: raw, hit: true, changed: false, action: 'off', raw, hits: allHits };
+  let out = raw;
+  let action = 'rewrite';
+  // 顺序很重要：先清客服套话（否则「作为AI助手」会被下面的 AI→自己 改成「作为自己助手」、
+  //   「很高兴为您服务」会被通用 为您 规则改成「很高兴服务」），再处理内部词。
+  if (cliche) out = humanCleanCliche(out);
+  if (humanModelHit(out)) {
+    out = humanPickFallback(raw); // 「模型」在 AI 语境里逐词改不自然 ⇒ 直接自然短句
+    action = 'fallback';
+  } else if (humanInternalHits(out).length) {
+    out = out
+      .replace(/(?:用|让|请|靠)\s*(?:AI|人工智能)\s*/gi, '自己')
+      .replace(/\bAI\b|人工智能/gi, '自己')
+      .replace(/智能体团队/g, '我们')
+      .replace(/智能体/g, '我')
+      .replace(/\bDSH\b/gi, '我')
+      .replace(/\bagents?\b/gi, '我')
+      .replace(/提示词/g, '要求')
+      .replace(/自动化流程|工作流/g, '流程')
+      .replace(/代码仓库/g, '项目')
+      .replace(/工作团队|团队/g, '我们')
+      .replace(/测试/g, '检查')
+      .replace(/审计/g, '检查')
+      .replace(/复审/g, '检查')
+      .replace(/复核/g, '核对')
+      .replace(/验收/g, '检查')
+      .replace(/检查检查/g, '检查')
+      .replace(/我们我们+/g, '我们')
+      .replace(/自己\s+(?=[\u4e00-\u9fff])/g, '自己')
+      .replace(/我我+/g, '我')
+      .replace(/我[ \t]+(?=[\u4e00-\u9fff])/g, '我');
+    if (!out.trim() || humanInternalHits(out).length || humanClicheHit(out)) {
+      out = humanPickFallback(raw);
+      action = 'fallback';
+    }
+  } else if (!out.trim() || humanClicheHit(out)) {
+    out = humanPickFallback(raw);
+    action = 'fallback';
+  }
+  return { text: out, hit: true, changed: out !== raw, action, raw, hits: allHits };
+}
+
 /**
  * 清洗一条**待外发**的 message（字符串 / 消息段数组）。
  *
@@ -10096,7 +10990,21 @@ export function cleanOutMessage(message) {
 }
 
 /** 每分钟看一眼：有没有"时间到了该交付"的 */
+let sweepInFlight = false;
 async function sweepDeliver() {
+  // 上一轮 sweep 还在等大文件上传时，本轮直接跳过（原来 60s 一次可重入、并发实例各自继续）
+  if (sweepInFlight) return;
+  sweepInFlight = true;
+  try {
+    await sweepDeliverInner();
+  } catch (e) {
+    log.warn(`[私聊工作] 交付巡检出错：${e.message}`);
+  } finally {
+    sweepInFlight = false;
+  }
+}
+
+async function sweepDeliverInner() {
   if (!botRef) return;
   const now = Date.now();
   for (const [uid, s] of Object.entries(st.uid ?? {})) {
@@ -10121,7 +11029,8 @@ async function sweepDeliver() {
     //    ⇒ 补一条**结构的**收敛判据（不是猜人话）：
     //      `stage` 停在 `done` + **手头没在跑活** + **产物比上次交付（`sentAt`）新** ⇒
     //      说明「活改完了但没走交付流程」⇒ 推回 `waiting`，让它按实际耗时算好时间再发 ✓
-    if (s?.stage === 'done' && !jobs.has(uid)) {
+    // 2026-12-17：DSH 模式由队长/团队 + qq_send 负责回话与发东西；旧代码靠产物时间猜状态的自动收敛停用
+    if (s?.stage === 'done' && !jobs.has(uid) && !dshDirect()) {
       let arts2 = [];
       try {
         arts2 = listOut(uid) ?? [];
@@ -10163,6 +11072,7 @@ async function sweepDeliver() {
       (s?.stage === 'intake' || s?.stage === 'confirming') &&
       !jobs.has(uid) &&
       engaged &&
+      !dshDirect() &&
       now - (Number(s.talkAt) || 0) > 10 * 60 * 1000
     ) {
       let arts = [];
@@ -10214,6 +11124,7 @@ async function sweepDeliver() {
         //    ⇒ 只发**这一轮做出来的**（mtime 晚于开工时间），并用 `pickAt` 那条路
         //      （它**不看 stage**，最可靠）✓
         let fresh = [];
+        let skippedBig = [];
         try {
           const outDir2 = outDir(uid);
           // ⚠️⚠️⚠️ 2026-10-19 修（用户：「**看一下为什么 saki 的文档一直没有交付**」）——
@@ -10235,7 +11146,7 @@ async function sweepDeliver() {
           const ZIP_RE = /\.(zip|7z|rar|tar|gz)$/i;
           const rank = (n) => (DOC_RE.test(n) ? 0 : IMG_RE.test(n) ? 1 : ZIP_RE.test(n) ? 3 : 2);
           // ⚠️ 2026-10-19：把"太大没选中"的也记下来 ⇒ 她答得出"压缩包太大，这条没发" ✓
-          const skippedBig = [];
+          skippedBig = [];
           // ⚠️⚠️ 2026-10-19 加：**超过发送上限的先排掉** ——
           //    现场那个 84MB 的 zip 就是"一直在交付"的元凶
           //    （配置 `privateWork.maxSendMB`，默认 30MB）⇒ 选它等于每轮都卡住 ✗
@@ -10345,8 +11256,10 @@ async function sweepDeliver() {
           //    `waiting` 那条路还能重试（`pickAt` 是一次性的，消费掉就没了 ✗）
           // ⚠️⚠️ 2026-10-20 改（用户：「**不是立刻发啊，是按实际用了多久再延长**」）——
           //    这里原来 = `now`（立刻发）⇒ 统一走 `deliverEtaAt()`：实际做了多久就再等多久 ✓
+          let spentMs = 0;
           {
             const r3 = deliverEtaAt(s, now);
+            spentMs = Number(r3.spent) || 0;
             s.etaAt = r3.etaAt;
             s.etaMinutes = Math.round(r3.wait / 60000);
           }
@@ -10377,7 +11290,16 @@ async function sweepDeliver() {
 
     // ⚠️ 2026-10-19 加：她说了「**XX 分钟后发**」（工具 `交付` 的 `时间` 参数）⇒ 到点就发 ✓
     //    ⚠️ 这一条**不看 stage**（`waiting` 那个是旧路）—— 活干完了、她只是想在某个点发 ✓
-    if (s?.pickAt && Number(s.pickAt) <= now) {
+    // DSH 模式：交付只由队长通过 qq_send 发（旧 pickAt / waiting 定时自动交付全部停用，
+    // 否则 qq_work 填 stage:waiting 后 60 秒内旧 sweep 会把产物/话术再发一遍）
+    if (!dshDirect() && s?.pickAt && Number(s.pickAt) <= now) {
+      if (isSleepTime(now)) {
+        const moved = avoidSleepTime(now);
+        s.pickAt = moved;
+        save();
+        log.info(`[私聊工作] 定时交付撞上睡觉时段（23:00–08:00）⇒ 顺延到 ${new Date(moved).toLocaleString('zh-CN')} 再发（${uid}）`);
+        continue;
+      }
       const pick = { scope: String(s.pickScope ?? ''), names: Array.isArray(s.pickNames) ? s.pickNames : [] };
       s.pickAt = 0;
       s.pickScope = '';
@@ -10391,6 +11313,7 @@ async function sweepDeliver() {
       }
       continue;
     }
+    if (dshDirect()) continue;
     if (s?.stage !== 'waiting') continue;
     if (jobs.has(uid)) continue;
     // ⚠️⚠️⚠️ 2026-10-19 修（用户：「**看一下为什么 saki 的文档一直没有交付**」）——
@@ -10408,6 +11331,13 @@ async function sweepDeliver() {
       log.info(`[私聊工作] 状态在"待交付"但没设过时间 ⇒ 按"做完就发"处理，这一轮就发（${uid}）✓`);
     }
     if (Number(s.etaAt) > now) continue;
+    if (isSleepTime(now)) {
+      const moved = avoidSleepTime(now);
+      s.etaAt = moved;
+      save();
+      log.info(`[私聊工作] 到点了但在睡觉时段（23:00–08:00）⇒ 交付顺延到 ${new Date(moved).toLocaleString('zh-CN')}（${uid}）`);
+      continue;
+    }
     try {
       await deliver(uid, botRef);
     } catch (e) {

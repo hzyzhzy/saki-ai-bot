@@ -1143,7 +1143,7 @@ if (config.ownerUpdate?.enable !== false && !privateWork.noLearn()) {
 //    ⇒ 所以 `owner-recent.js` 写入前会**按文本去重**（同一句已经有了就跳过 ✓），不会互相踩 ✗。
 //    好处：**他在哪个群说的话，那个群的号就会把它总结进去** ⇒ 别的号、私聊也读得到 ✓
 //    （这就是用户要的"跨群和私聊"✓）
-if (config.ownerRecent?.enable !== false) {
+if (config.ownerRecent?.enable !== false && !privateWork.noLearn()) {
   const everySum = config.ownerRecent?.summarizeIntervalMs ?? 600000;
   setInterval(() => {
     ownerRecent

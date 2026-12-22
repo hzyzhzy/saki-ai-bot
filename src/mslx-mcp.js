@@ -86,7 +86,9 @@ export function makePanel(cfg = {}) {
         if (c?.type === 'text') texts.push(String(c.text ?? ''));
         else if (c && typeof c === 'object') texts.push(JSON.stringify(c).slice(0, 800));
       }
-      return { ok: res.isError !== true, text: texts.join('\n').slice(0, 8000) };
+      /* ⚠️ 2026-12-16：原来截 8000 字 —— 日志被 C2ME 刷屏时连 `data get` 的回显都截不到 ✗
+       *   调到 30000（各个调用方自己再截：看日志那支截 4000、子代理消息截 4000）✓ */
+      return { ok: res.isError !== true, text: texts.join('\n').slice(0, 30000) };
     },
   };
 }

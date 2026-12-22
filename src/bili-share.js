@@ -273,7 +273,7 @@ load();
 function slot(gid, create = true) {
   const g = String(gid ?? '').trim();
   if (!g) return null;
-  if (!st.by[g] && create) st.by[g] = { fired: 0, target: 0, lastAt: 0 };
+  if (!st.by[g] && create) st.by[g] = { fired: 0, target: 0, lastAt: 0, planAt: 0 };
   return st.by[g] ?? null;
 }
 
@@ -291,6 +291,7 @@ function rollDay() {
       st.by[g].fired = 0;
       st.by[g].target = 0;
       st.by[g].lastAt = 0;
+      st.by[g].planAt = 0;
     }
     save();
   }
@@ -331,16 +332,31 @@ export function due(gid, now = Date.now()) {
   if (s.fired >= want) return { due: false, why: `这个群今天已经发够 ${s.fired}/${want} 条` };
   // ③ 时段（默认 9~23 点；⚠️ 半夜不发）
   const w = cfgFor(g);
-  const h = new Date(now).getHours();
+  const dNow = new Date(now);
   const lo = Math.min(23, Math.max(0, Number(w.startHour ?? 9) || 0));
   const hi = Math.min(24, Math.max(1, Number(w.endHour ?? 23) || 23));
-  if (h < lo || h >= hi) return { due: false, why: `不在时段（${lo}~${hi} 点）` };
+  const dLo = new Date(dNow); dLo.setHours(lo, 0, 0, 0);
+  const dHi = new Date(dNow); dHi.setHours(hi, 0, 0, 0);
+  const wStart = dLo.getTime();
+  const wEnd = dHi.getTime();
+  if (now < wStart || now >= wEnd) return { due: false, why: `不在时段（${lo}~${hi} 点）` };
+  /* 2026-12-22：每天每群每条在 [startHour, endHour) 里随机排一个时刻（planAt，落盘），
+   * 到点前不发；发完清掉 planAt，下一条重新随机，避免都挤在开窗那一刻 */
+  const hm = (ts) => { const d = new Date(ts); const p = (n) => String(n).padStart(2, '0'); return `${p(d.getHours())}:${p(d.getMinutes())}`; };
+  if (!s.planAt || s.planAt < wStart || s.planAt >= wEnd) {
+    const from = Math.max(wStart, now);
+    s.planAt = from + Math.floor(Math.random() * Math.max(1, wEnd - from));
+    save();
+  }
+  if (now < s.planAt) return { due: false, why: `今天随机排到 ${hm(s.planAt)}（还没到）` };
   // ④ 冷却（两条之间至少隔这么久，默认 4 小时；**按群**算）
   const cool = Math.max(0, Number(w.cooldownMs ?? 4 * 3600 * 1000) || 0);
   if (s.lastAt && now - s.lastAt < cool) {
+    s.planAt = 0;
+    save();
     return { due: false, why: `冷却中（还要 ${Math.round((cool - (now - s.lastAt)) / 60000)} 分钟）` };
   }
-  return { due: true, why: `该发（这个群今天第 ${s.fired + 1}/${want} 条）` };
+  return { due: true, why: `该发（这个群今天第 ${s.fired + 1}/${want} 条，随机时刻 ${hm(s.planAt)}）` };
 }
 
 /** 这个群的关键词列表（一行一个；也认逗号/顿号分隔）✓ 去空、去重、太短的丢掉 */
@@ -643,9 +659,10 @@ async function sendOne(bot, gid, { force = false, keywords = null, take = null }
     releaseGap(g, bot?.selfId); // 没发成功 ⇒ 闸还回去（否则这个群白等 10 分钟）
     return { sent: false, why: `发送失败：${e.message}`, gid: g };
   }
-  const s = slot(g) ?? { fired: 0, target: 0, lastAt: 0 };
+  const s = slot(g) ?? { fired: 0, target: 0, lastAt: 0, planAt: 0 };
   s.fired += 1;
   s.lastAt = Date.now();
+  s.planAt = 0;
   st.sent = [...st.sent, v.bvid].slice(-80);
   // ⚠️ 2026-10-16：**按群**也记一笔（同一个群不许重复发同一条 ✓，见 `isSent`）
   markSent(g, v.bvid);

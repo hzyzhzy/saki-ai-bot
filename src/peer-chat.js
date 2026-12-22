@@ -44,6 +44,22 @@ const FILE = process.env.QQBOT_PEERCHAT_FILE
 const cfg = () => config.peerChat ?? {};
 const nz = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
 const dayOf = (t) => new Date(t).toISOString().slice(0, 10);
+const localDay = (t) => {
+  const d = new Date(t);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+const dayWindow = (now) => {
+  const d = new Date(now);
+  const ws = new Date(d); ws.setHours(9, 0, 0, 0);
+  const we = new Date(d); we.setHours(23, 0, 0, 0);
+  return { ws: ws.getTime(), we: we.getTime() };
+};
+const fmtHM = (ts) => {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+};
 
 /**
  * 这个功能开着吗。
@@ -59,7 +75,7 @@ function enabled() {
   return cfg().enable !== false;
 }
 
-let state = { day: '', counts: {}, lastAt: {}, lastPeer: {} };
+let state = { day: '', counts: {}, lastAt: {}, lastPeer: {}, plan: {} };
 function load() {
   try {
     const j = JSON.parse(readFileSync(FILE, 'utf8'));
@@ -101,17 +117,41 @@ export function shouldPing(now, gid, lastMsgAt) {
 
   const hour = new Date(now).getHours();
   if (hour < 9 || hour >= 23) return { ok: false, reason: `这个点（${hour} 点）不去找它` };
+  const _cap0 = capFor(gid);
+  if (_cap0 <= 0) return { ok: false, reason: `收紧度 ${strictnessOf(gid)} ⇒ 今天不主动找同类（上限 0 次）` };
+
+  /* 2026-12-22：每个群每天在 9~23 点内随机排一个时刻（state.plan，落盘），
+   * 到点之前不找；到点那轮若群里有活动或还在冷却，就顺延 10~50 分钟再看，
+   * 避免开窗那一刻把所有群都触发 */
+  const lday = localDay(now);
+  const { we: _we } = dayWindow(now);
+  state.plan ??= {};
+  let pl = state.plan[String(gid)];
+  if (!pl || pl.day !== lday || !(Number(pl.at) > 0)) {
+    const at = now + Math.floor(Math.random() * Math.max(1, _we - now));
+    state.plan[String(gid)] = { day: lday, at };
+    save();
+    pl = state.plan[String(gid)];
+  }
+  if (now < Number(pl.at)) return { ok: false, reason: `今天随机排到 ${fmtHM(pl.at)}（还没到点）` };
+  const reroll = () => {
+    const nextAt = Math.min(_we - 60000, now + Math.round((10 + Math.random() * 40) * 60000));
+    state.plan[String(gid)] = { day: lday, at: Math.max(now + 60000, nextAt) };
+    save();
+  };
 
   if (!lastMsgAt) return { ok: false, reason: '不知道群里最后一条是什么时候' };
   const idleMs = Math.max(60000, nz(cfg().idleMs, 15 * 60 * 1000));
   const idle = now - Number(lastMsgAt);
   if (idle < idleMs) {
+    reroll();
     return { ok: false, reason: `群里刚还有人说话（${Math.round(idle / 1000)} 秒前）` };
   }
 
   const cool = Math.max(60000, nz(cfg().cooldownMs, 90 * 60 * 1000));
   const last = Number(state.lastAt?.[String(gid)] ?? 0);
   if (now - last < cool) {
+    reroll();
     return { ok: false, reason: `还在冷却（${Math.ceil((cool - (now - last)) / 60000)} 分钟后才行）` };
   }
 
@@ -159,10 +199,18 @@ export function strictnessOf(gid) {
  *   ⚠️ 下限 1：真要配了就至少留一次，别让它变成"永远不搭话"（配置里 `enable` 才是总开关）✓
  */
 export function capFor(gid) {
-  const base = Math.max(1, nz(cfg().maxPerDay, 8));
   const s = strictnessOf(gid);
-  const factor = 1 - 0.8 * (s / 100);
-  return Math.max(1, Math.round(base * factor));
+  /* 2026-12-22 按群收紧度分档（用户定）：
+   *   ≥90 → 0 次；60~90 → 1 次；30~60 → 2~3 次；<30 → 3 次以上（3~5）
+   *   30~60 / <30 的每日次数用 (gid|日期) 的稳定哈希摇，当天固定不反复变 */
+  if (s >= 90) return 0;
+  if (s >= 60) return 1;
+  let h = 0;
+  const str = `${String(gid ?? '')}|${localDay(Date.now())}`;
+  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+  const seed = Math.abs(h);
+  if (s >= 30) return 2 + (seed % 2); // 2~3 次
+  return 3 + (seed % 3); // 3~5 次（3 次以上）
 }
 
 
@@ -287,6 +335,8 @@ export function note(gid, peer, now = Date.now(), text = '') {
   state.counts[String(gid)] = Number(state.counts?.[String(gid)] ?? 0) + 1;
   state.lastAt[String(gid)] = at;
   state.lastPeer[String(gid)] = String(peer ?? '');
+  // 发过 / 回过一次 ⇒ 今天的随机计划作废，下次 tick 重新随机（2026-12-22）
+  if (state.plan?.[String(gid)]) delete state.plan[String(gid)];
   // ⚠️ 有人把 `text` 传在第三位时（老写法）⇒ 顺手把话也一起记下来，别把它当时间戳丢掉 ✓
   const maybeText = typeof now === 'string' ? now : '';
   text = String(text ?? '').trim() || maybeText;

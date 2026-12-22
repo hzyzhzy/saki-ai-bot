@@ -1318,6 +1318,20 @@ function matchNameToUid(name, groupId = '') {
    *   （名字表里存的都是"名字"，拿号码去比当然比不上 ⇒ 被她当成"这个人不存在" ✗✗）
    *   ⚠️ 只认 5~12 位，避免把"123"这种当号码 */
   if (/^\d+$/.test(q)) return /^\d{5,12}$/.test(q) ? q : '';
+  /* 最近在本群真说过话的人里精确同名优先 —— 名字表里的本群名片可能是旧的/别人的记录
+   * （12-21 现场：Ch1hayaAnonQWQ 在群 200000007 真人 uid=10000004，但名字表里本群名片
+   * 还挂着 394842535（本群 recent 0 条），等人提醒绑错 uid 永远不触发） */
+  try {
+    const g = String(groupId ?? '').trim();
+    if (g) {
+      const uids = new Set();
+      for (const it of recent.recentItems(g, 300)) {
+        if (it.self) continue;
+        if (String(it.name ?? '').trim().toLowerCase() === q) uids.add(String(it.userId));
+      }
+      if (uids.size === 1) return [...uids][0];
+    }
+  } catch {}
   try {
     const hit = names.findByName(q, groupId);
     if (hit) return hit;
@@ -2403,6 +2417,24 @@ export class Bot {
     }
 
     if (payload.post_type !== 'message') return;
+    // 协议端偶尔重复推送同一条消息，按 message_id 去个重
+    try {
+      const _mid = payload?.message_id != null ? String(payload.message_id) : '';
+      if (_mid) {
+        this._seenMid ||= new Map();
+        const _now = Date.now();
+        if (this._seenMid.has(_mid)) {
+          log.info(`[去重] message_id=${_mid} 重复推送 ⇒ 忽略`);
+          return;
+        }
+        this._seenMid.set(_mid, _now);
+        if (this._seenMid.size > 800) {
+          for (const [k, t] of this._seenMid) {
+            if (_now - Number(t || 0) > 10 * 60 * 1000) this._seenMid.delete(k);
+          }
+        }
+      }
+    } catch {}
     // ⚠️⚠️ 2026-10-16 加：**自己发出去的消息被协议端回显回来** ⇒ 整个忽略
     //    （不忽略的话她会把"自己刚发的文件"当成对方发来的 ⇒ 视角反了 + 白跑一次预读 ✗）
     if (this.isOwnEcho(payload)) {
@@ -5736,7 +5768,7 @@ export class Bot {
     //      也不会被塞进补发箱（`outbox`）等接管结束再"补发一堆" ✗
     if (this.takeoverOn() && /^send/.test(String(action))) {
       log.debug(`[接管] 拦下一个外发接口：${action}`);
-      return Promise.resolve({ status: 'ok', retcode: 0, data: { message_id: 0 } });
+      return Promise.resolve({ status: 'ok', retcode: 0, data: { message_id: 0 }, swallowed: true, swallowReason: 'takeover' });
     }
     // ⚠️⚠️ 2026-10-16 加（用户截图：「**这个 @ 的名字不对，要自动填充上群昵称，
     //    最好是蓝色字的格式**」）——
@@ -5782,7 +5814,7 @@ export class Bot {
         //    ⇒ 改成看 `group_id`：**有 group_id 就是群消息，一律别按** ✓
         if (!params?.group_id && privateWork.holdReply({ message_type: 'private', user_id: params?.user_id })) {
           log.info(`[工作模式] 他在催进度 ⇒ 这条先按住（等看进度的子代理回来）✓`);
-          return Promise.resolve({ status: 'ok', retcode: 0, data: { message_id: 0 } });
+          return Promise.resolve({ status: 'ok', retcode: 0, data: { message_id: 0 }, swallowed: true, swallowReason: 'holdReply' });
         }
         // ⚠️⚠️ 2026-10-16 加（用户：「**催促逻辑也一并改了**」）——
         //    群任务那条也是"催进度先按住"（见 `agent-bridge.js` 的 `holdGroup`）：
@@ -5790,7 +5822,7 @@ export class Bot {
         //    再由群任务那边主动发**一句短的** ✓（回太快像在摸鱼 ✗）
         if (params?.group_id && agentBridge.isGroupHeld?.(params.group_id)) {
           log.info(`[工作模式] 群里在催进度 ⇒ 这条先按住（等看完进度的子代理回来）✓`);
-          return Promise.resolve({ status: 'ok', retcode: 0, data: { message_id: 0 } });
+          return Promise.resolve({ status: 'ok', retcode: 0, data: { message_id: 0 }, swallowed: true, swallowReason: 'groupHeld' });
         }
         const cleaned = privateWork.cleanOutMessage(params.message);
         if (cleaned === '' || cleaned === null) {
@@ -5799,7 +5831,7 @@ export class Bot {
             `[工作模式] 拦下一条带错误痕迹的外发（${action}）：` +
               `${JSON.stringify(params.message).slice(0, 80)}`,
           );
-          return Promise.resolve({ status: 'ok', retcode: 0, data: { message_id: 0 } });
+          return Promise.resolve({ status: 'ok', retcode: 0, data: { message_id: 0 }, swallowed: true, swallowReason: 'cleanedOut' });
         }
         params = { ...params, message: cleaned };
       }
@@ -5833,7 +5865,7 @@ export class Bot {
         //    才发出去（分条顺序乱掉 ✗），而且调用方拿不到真回包（`sentFirst` / 分条计数会错 ✗）
         return privateWork.settlePayHold(String(params?.user_id ?? ''), params.message, this, (out) =>
           out == null
-            ? Promise.resolve({ status: 'ok', retcode: 0, data: { message_id: 0 } })
+            ? Promise.resolve({ status: 'ok', retcode: 0, data: { message_id: 0 }, swallowed: true, swallowReason: 'payHoldSkipped' })
             : this.call(action, { ...p2, message: out }),
         );
       }
@@ -5920,6 +5952,21 @@ export class Bot {
             napcatRecover.onSendOk();
           } catch {}
         }
+        // 直发也要记一笔，不然 self-msg-sync 会当成人工发的
+        try {
+          if (action === 'send_private_msg' && r && r.swallowed !== true && String(r.status ?? '').toLowerCase() !== 'failed' && Number.isFinite(Number(r.data?.message_id ?? r.message_id ?? 0)) && Number(r.data?.message_id ?? r.message_id ?? 0) !== 0) {
+            const msg = params?.message;
+            let txt = '';
+            if (typeof msg === 'string') txt = msg;
+            else if (Array.isArray(msg)) txt = msg.filter((s) => s?.type === 'text').map((s) => String(s?.data?.text ?? '')).join('');
+            txt = txt.trim();
+            if (txt) {
+              const arr = (globalThis.__botSentTexts ||= []);
+              arr.push({ at: Date.now(), uid: String(params?.user_id ?? ''), text: txt });
+              if (arr.length > 200) arr.splice(0, arr.length - 200);
+            }
+          }
+        } catch {}
         return r;
       },
       (e) => {
@@ -5940,6 +5987,7 @@ export class Bot {
    *    ⇒ 默认改成"**图片**"，谁要表情谁显式写 `asSticker: true`（`sendFace` 那两处）。
    */
   async sendText(event, text, { reply = false, faceFile = null, asSticker = false, force = false } = {}) {
+    // 发出去了再记账（统一在 bot.call 里），别在闸门前就记
     /* ⚠️⚠️⚠️ 2026-11-24 加（用户：「**为什么还是带戳一戳的暗号**」）——
      *   `sendChunk` 里那道剥离只管"分条发送"这一条路；**归属核对的 `fixed` 文本**、
      *   语音兜底、别的直发入口都照样能把 `[戳一戳]` 带出去（日志 15:58 就是
@@ -7771,7 +7819,13 @@ export class Bot {
    * ⚠️ 任何异常都**退回纯文本** —— 绝不能因为解析失败把回复弄丢。
    */
   splitAtMentions(event, text) {
-    const mk = (t) => ({ type: 'text', data: { text: stripMdLite(t) } });
+    /* 没对上同类池的 `@名字` 一律剥掉，绝不让「@不存在的人」当文字发出去（2026-12-22） */
+    const stripBadAt = (s) => {
+      const str = String(s ?? '');
+      if (!str.includes('@')) return str;
+      return str.replace(/(^|[^0-9A-Za-z\u4e00-\u9fff])@([A-Za-z0-9_\u4e00-\u9fff]{1,24})/g, (m, pre) => pre);
+    };
+    const mk = (t) => ({ type: 'text', data: { text: stripMdLite(stripBadAt(t)) } });
     const raw = String(text ?? '');
     const gid = String(event?.group_id ?? '');
     if (!gid || !raw.includes('@')) return [mk(raw)];
@@ -8564,7 +8618,8 @@ export class Bot {
             for (const sg of segsS) {
               if (sg?.type !== 'file') continue;
               const n = String(sg.data?.name || sg.data?.file || sg.data?.filename || '').toLowerCase();
-              if (/\.(log|txt|zip|crash|gz)$/.test(n) || /log|crash/.test(n)) return true;
+              // .txt 可能是需求文档，只认真正的日志/崩溃文件
+              if (/\.(log|zip|crash|gz)$/.test(n) || /log|crash/.test(n)) return true;
             }
           } catch {}
           return false;
@@ -8577,7 +8632,10 @@ export class Bot {
           }
         })();
         const isServerMsg = hasLogFile || (plainS ? this.looksServerTalk(plainS) : false);
-        if (isServerMsg && !isMainAccount()) {
+        // 工作模式私聊不让位，不然回复发不出去没人理
+        let isWorkMsg = false;
+        try { isWorkMsg = privateWork.isWorkChat?.(event) === true; } catch {}
+        if (isServerMsg && !isMainAccount() && !isWorkMsg) {
           log.info(
             `[让位] 这条是服务器的事（${hasLogFile ? '带了日志/崩溃文件' : plainS.slice(0, 16)}）` +
               ' → **让给主号**，我这边不碰',
@@ -9450,7 +9508,12 @@ if (b.enable === false) {
     //    ⚠️ 代价：工作模式私聊要**等他说完 20 秒**她才开口（他就一个人，等得起）✓
     //    ⚠️ 只对工作模式的私聊生效：普通私聊、群聊一行没动 ✓
     if (String(event.message_type ?? '') === 'private' && privateWork.enabled()) {
-      const workMs = Math.max(0, Number(config.privateWork?.mergeMs ?? 20000));
+      let workMs = Math.max(0, Number(config.privateWork?.mergeMs ?? 20000));
+      // 2026-12-17：DSH 已经把这一轮的回复算好了（dualBox 里有文本）⇒ 不用干等 20 秒；
+      //   只留 1.2 秒的合并窗口（防手快连发两条）。只发文件/没文本的仍按 mergeMs 等。
+      try {
+        if (privateWork.hasDualText?.(event.user_id)) workMs = Math.min(workMs, 1200);
+      } catch {}
       if (workMs > waitMs) {
         waitMs = workMs;
         log.debug(`[${bkey}] 工作模式私聊 ⇒ 合并窗口放到 ${workMs}ms（他把要求分几条发）`);
@@ -9726,7 +9789,8 @@ if (b.enable === false) {
     //    攒够几条由 `owner-recent.js` 让模型**总结**成短句、写进 owner.md 末尾区块 ✓
     //    ⚠️ 只攒**他本人**的（`config.ownerQQ`）—— 别人的话不进这块 ✗
     //    ⚠️ 这里只"攒"（落盘，很便宜）；总结是后台定时做的 ✓
-    if (config.ownerQQ && String(event?.user_id ?? '') === String(config.ownerQQ)) {
+    // 工作号私聊是接单/客户对话，不能写进共享的主人近况（会被 Saki 的日记/提示词当自己的经历）
+    if (config.ownerQQ && String(event?.user_id ?? '') === String(config.ownerQQ) && !privateWork.noLearn()) {
       const saidNow = this._textOf(event);
       try {
         ownerRecent.noteOwnerTalk(saidNow, {
@@ -10531,18 +10595,17 @@ const mForget = /^(?:忘记|删掉|删除|忘掉)\s*[:：]\s*(.+)$/.exec(text);
       });
       if (cands.length) {
         // ① 捡缓存（不区分「看没看出在指代」—— 反正不要钱）
-        if (!vision) {
-          const cached = visionCache.cachedDescriptions(cands.map((c) => c.file));
+        {
+          const cachedAll = visionCache.cachedDescriptions(cands.map((c) => c.file));
+          /* ⚠️⚠️⚠️ 2026-12-20 改（用户：「**不是末尾，是图片在历史的哪里就拼到哪里**」）——
+           *   早前发过的图不再拼成一段 backgroundBlock 塞进 `vision`（那会堆在当前消息末尾）；
+           *   改成由 `recent.contextText()` 把描述直接贴在那条图片消息的**那一行**上 ✓
+           *   这里只负责：缓存里的打诊断日志 + 没缓存的那张补识别（进缓存后 contextText 会带上）✓ */
+          const cached = cachedAll;
           if (cached.length) {
-            // ⚠️⚠️ 2026-11-24 改：**不再用 `visionBlock()`** —— 它开头就断言
-            //    「你已经看过这张图了，绝对不要说看不到图」，可这些是**跟当前这句话无关的旧图**
-            //    ⇒ 她读到"有图"就当"他在让我看图"（实测：说显卡型号那次她回"我没看到图"）✗
-            //    `backgroundBlock()` 只当背景摆着，并明确"没提图就别提图" ✓
             const byFile = new Map(cands.map((c) => [c.file, c]));
-            vision = visionCache.backgroundBlock(cached, (c) => imgOrigin(byFile.get(c.file)));
-            visionRaw = visionCache.visionDescriptions(cached);
             log.info(
-              `[${who}] 上下文里有 ${cached.length} 张早前发过的图（缓存描述）→ 当**背景**带给她（不声称"你看过图"）`,
+              `[${who}] 上下文里有 ${cached.length} 张早前发过的图（缓存描述）→ 拼到聊天记录里对应那行（不是末尾）`,
             );
             // ⚠️⚠️ 2026-11-24 诊断（用户：「问题主要是当时根本没发图」）——
             //    之前这行只报"有几张"，**不报是谁发的、哪个文件、什么时候** ⇒
@@ -10565,8 +10628,8 @@ const mForget = /^(?:忘记|删掉|删除|忘掉)\s*[:：]\s*(.+)$/.exec(text);
             log.info(`[识图·缓存] ${cached.map((c) => c.desc).join(' ⏐ ').slice(0, 400)}`);
           }
         }
-        // ② 没缓存 → 识别
-        if (!vision) {
+        // ② 没缓存 → 识别（不管当前消息自己有没有图：早前那张也要补出来，拼在它自己那行）
+        {
           // ⚠️⚠️ 2026-09-23 放宽判据（用户截图：「这个机器人识别到图片了吗，
           //    按道理 @ 她应该会读一遍图片的」）。
           //
@@ -10596,14 +10659,10 @@ const mForget = /^(?:忘记|删掉|删除|忘掉)\s*[:：]\s*(.+)$/.exec(text);
                 (a, p) => this.call(a, p),
               );
               if (seen.length) {
-                // ⚠️⚠️ 2026-11-24：补识图这条路**同样不能用 `visionBlock()`** ——
-                //    它的判据是"上下文里有图就识别"，跟当前这句话在说什么没关系，
-                //    所以拿到的也常常是**背景旧图**（见上面 `backgroundBlock` 的注释）✗
-                const byFileBack = new Map(cands.map((c) => [c.file, c]));
-                vision = visionCache.backgroundBlock(seen, (s) => imgOrigin(byFileBack.get(s.file)));
-                visionRaw = visionCache.visionDescriptions(seen);
+                /* ⚠️⚠️ 2026-12-20：不往 vision 里塞 backgroundBlock 了 —— 描述进缓存后由
+                 *   `recent.contextText()` 拼到**那条图片消息自己的那一行**上 ✓ */
                 log.info(
-                  `[${who}] 上下文有早前的图 → 补识图 ${seen.length} 张（${cands.map((c) => c.name).join('、')} 发的）→ 当背景带给她`,
+                  `[${who}] 上下文有早前的图 → 补识图 ${seen.length} 张（${cands.map((c) => c.name).join('、')} 发的）→ 拼到聊天记录对应那行`,
                 );
                 // ⚠️ 2026-09-17 加（诊断用）：同上，把描述内容记下来
                 log.info(`[识图·补做] ${seen.map((s) => s.desc).join(' ⏐ ').slice(0, 400)}`);
@@ -10987,6 +11046,20 @@ const mForget = /^(?:忘记|删掉|删除|忘掉)\s*[:：]\s*(.+)$/.exec(text);
       },
     ];
 
+    /* ⚠️⚠️⚠️ 2026-12-20 修（用户：「**为什么没有新图**」；她思考里说「提示里没有视觉识别结果」）——
+     *   视觉识别结果原来只拼在**动态背景段**（messages[1]）里；
+     *   而动态段 12-03 之后放在 **history 之前**，history 有 ~160 条 ⇒ 视觉段跟当前这句
+     *   隔了一百多条消息，模型压根没把它当成"这轮的图" ✗（实测 01:01:44 那轮：prompt 里有
+     *   508 字截图描述、`含视觉识别段=true`，但模型说"没有视觉结果段落"）
+     *   ⇒ 把这轮的 `vision` **再贴一份到当前这条消息末尾**（就近）；背景段那份保留不动 ✓
+     *   ⚠️ 只动最后这一条 user（每轮都变的部分），不动静态前缀和历史 ⇒ 不吃缓存 ✓ */
+    if (vision) {
+      const _curMsg = messages[messages.length - 1];
+      if (_curMsg && _curMsg.role === 'user' && typeof _curMsg.content === 'string') {
+        _curMsg.content = `${_curMsg.content}\n\n${vision}`;
+      }
+    }
+
     // ── 引用内容（2026-09-13 加，用户要求）──
     //
     // 「引用段能不能保留，很多时候都需要机器人读取引用内容来回答问题」。
@@ -11037,19 +11110,87 @@ const mForget = /^(?:忘记|删掉|删除|忘掉)\s*[:：]\s*(.+)$/.exec(text);
     //        自己生成只会说出「弄好了喊你」那种空头承诺 ✗
     //    · 盒子里是空的（agent 这轮没说话 / 开关关了）⇒ 照常走下面自己生成 ✓
     if (event?.message_type === 'private') {
+      let dualItem = null;
       let dual = '';
       try {
-        dual = privateWork.takeDualText?.(event.user_id) ?? '';
+        dualItem = privateWork.takeDualItem?.(event.user_id) ?? null;
+        dual = dualItem ? String(dualItem.text ?? '') : '';
       } catch {}
       if (dual) {
-        log.info(`[双通道] 这条直接发 agent 的说法（${dual.length} 字），不跑自己的模型`);
-        await this.sendText(event, dual, { reply: false }).catch(() => {});
+        log.info(`[双通道] 这条直接发 DSH 的说法（${dual.length} 字），不跑自己的模型`);
+        // ⚠️ 2026-12-17：DSH 侧（影子/队长）的回复也进「思考链」页面（一张卡片：原文 + 思考 + 回复 + 模型/用量）
+        try {
+          const _from = String(event?.sender?.card || event?.sender?.nickname || event?.user_id || '');
+          const _raw = String(event?.raw_message ?? (dualItem?.cust ?? ''));
+          const _tl = thinkLog.start({
+            gid: '',
+            who: String(this.selfId ?? ''),
+            from: _from,
+            msgText: _raw,
+            quoted: [{ name: _from, text: _raw.slice(0, 400) }],
+            reason: '工作模式 · DSH 0.3 影子/队长直发（不润色）',
+            model: String(dualItem?.model ?? ''),
+          });
+          if (dualItem?.thinking) thinkLog.appendThink(_tl, String(dualItem.thinking));
+          const _u = dualItem?.usage;
+          thinkLog.finish(_tl, {
+            reply: dual,
+            ...(dualItem?.model ? { model: String(dualItem.model) } : {}),
+            modelNote: 'DSH 0.3 工作模式',
+            ...(_u
+              ? {
+                  usage: {
+                    prompt_tokens: Number(_u.in || 0) + Number(_u.cache || 0),
+                    completion_tokens: Number(_u.out || 0),
+                    prompt_cache_hit_tokens: Number(_u.cache || 0),
+                  },
+                }
+              : {}),
+          });
+        } catch (e) {
+          log.debug(`[思考链] DSH 卡片失败：${e.message}`);
+        }
+        // 2026-12-17：DSH 的回复也走分条（和普通回复同一套 splitForSend）；条间用 chunkDelay
+        let pieces = [];
+        try {
+          pieces = this.splitForSend ? this.splitForSend(dual) : [];
+        } catch {}
+        if (!Array.isArray(pieces) || !pieces.length) pieces = [dual];
+        if (pieces.length > 1) {
+          log.info(`[分条] DSH 回复 ${dual.length} 字 → 拆成 ${pieces.length} 条（各 ${pieces.map((c) => c.length).join('/')} 字）`);
+        }
+        // ⚠️ 打字时间要把 DSH 已经花的时间算进去（不然还要再等 n 字 × typeDelayPerChar）
+        try {
+          const _t0 = Number(dualItem?.at || Date.now()) - Number(dualItem?.ms || 0);
+          this._genAt = _t0;
+          this._typingFrom = _t0;
+        } catch {}
+        for (let _i = 0; _i < pieces.length; _i++) {
+          const _piece = pieces[_i];
+          if (!_piece) continue;
+          if (_i > 0) {
+            try {
+              const _wait = chunkDelay();
+              if (_wait > 0) await new Promise((r) => setTimeout(r, _wait));
+            } catch {}
+          }
+          await this.sendText(event, _piece, { reply: false }).catch(() => {});
+        }
         try {
           privateWork.noteMyReply(event, dual, this, '', dual);
         } catch {}
         return;
       }
     }
+
+    // 2026-12-17 改：工作模式私聊**只走 DSH**（bot 侧回话通道已关）
+    //   DSH 这轮没给话（超时 / 没说话 / 连不上）⇒ 这条就不回，**不再自己生成**
+    try {
+      if (privateWork.isWorkChat(event)) {
+        log.info('[工作模式] DSH 这轮没回话 ⇒ bot 侧回话通道已关闭，这条不回');
+        return;
+      }
+    } catch {}
 
     const controller = new AbortController();
     this.running ??= new Map();
@@ -11855,8 +11996,10 @@ if (privateWork.isWorkChat(event)) return false;
          *   ⚠️ 2 是**硬上限**（不是"最多两轮"这么随意）：每多一轮 = 多一次生成，
          *     模型不调工具时 `calls.length === 0` 立刻 break，所以正常只有一轮 ✓
          *   ⚠️ 防无限循环靠这个上限 + 每轮清 `solveReport.toolCalls`（见下面）✓ */
-        /* ⚠️ 2026-11-21（用户：「**可以连续调不同工具，但是不能连续调相同工具**」）——
-       *   同名工具第二次出现就跳过；不同工具照常允许 ✓ */
+        /* ⚠️⚠️ 2026-12-20 改（用户：「**相同工具要能多次调用**」）——
+         *   原来按**工具名**去重（`_usedTools.has(r.cn)`）⇒ 第 1 轮「看日志」查了 919 行，
+         *   第 2 轮想查 880 行（同工具、不同参数）被当成"同名"直接跳过 ✗
+         *   ⇒ 去重键改成 **工具名 + 参数**：同工具换参数照常能调；**同名同参数**才跳过（防模型重复发同一调用）✓ */
       const _usedTools = new Set();
       while (toolRounds < 3) {
             /* ⚠️ 2026-11-21 从 2 → **3**（用户：②**好像不能连续调工具，第二次调就截断了**）——
@@ -11889,12 +12032,13 @@ if (privateWork.isWorkChat(event)) return false;
               log.info(`[${who}] 有一次工具调用没认出来（不执行）：${r.why}`);
               continue;
             }
-            /* ⚠️ 2026-11-21：**同名工具只调一次**（不同工具照常）*/
-          if (_usedTools.has(r.cn)) {
-            log.info(`[${who}] 工具「${r.cn}」这一轮已经调过了 ⇒ 跳过（同名不重复调）`);
+            /* ⚠️ 2026-12-20：**同名同参数**才跳过（同工具换参数照常调，见上面那段）*/
+          const _sig = `${r.cn}|${JSON.stringify(r.args ?? {})}`;
+          if (_usedTools.has(_sig)) {
+            log.info(`[${who}] 工具「${r.cn}」这一轮已经用同一组参数调过了 ⇒ 跳过（同名同参不重复调）`);
             continue;
           }
-          _usedTools.add(r.cn);
+          _usedTools.add(_sig);
           calls.push({ name: r.cn, args: r.args });
           }
           if (calls.length) {
@@ -13124,6 +13268,15 @@ if (privateWork.isWorkChat(event)) return false;
               }
               await this.sendText(event, pieces[k], { reply: false });
             }
+            /* ⚠️⚠️ 2026-12-17 修（用户：「**为什么这个表情实际没发出去**」）——
+             *   现场：11:25:43 她调「发送表情」⇒ `event._pendingFace` 排着队（等正文发完再发）；
+             *   可正文**第一次返回空**、走了这条重试路 —— 这里原来直接 sendText，**没把排队的表情补发** ✗
+             *   ⇒ 正文发完后按 sendChunk 同口径补发（只一张、发完清空）✓ */
+            if (event?._pendingFace) {
+              const _pfR = String(event._pendingFace);
+              event._pendingFace = '';
+              try { await sleep(280); await this.sendFace(event, _pfR); } catch (e) { log.warn(`表情补发失败：${e.message}`); }
+            }
             retried = true;
             full = full2;
             sentFirst = true;
@@ -13136,6 +13289,12 @@ if (privateWork.isWorkChat(event)) return false;
           // 重试也空 → 说人话，别报内部错误
           log.warn(`[${who}] 模型连续两次返回空内容`);
           await this.sendText(event, '咦，我这会儿有点卡壳，等下再问一次', { reply: false });
+          /* ⚠️ 2026-12-17：重试都空也要把排队的表情发掉（不然它永远卡在队列里 ✗） */
+          if (event?._pendingFace) {
+            const _pfF = String(event._pendingFace);
+            event._pendingFace = '';
+            try { await this.sendFace(event, _pfF); } catch (e) { log.warn(`表情兜底发送失败：${e.message}`); }
+          }
           return;
         }
       }
@@ -15488,7 +15647,10 @@ if (privateWork.isWorkChat(event)) return false;
           .map(([id, k]) => `· ${bare(id)} × ${k}`).join('\n');
         const row = (r) => `(${r[0]}, ${r[1]}, ${r[2]}) ${bare(r[3])}`;
 
-        if (what === '玩家') {
+        if (what === '玩家' || what === '玩家详情') {
+          /* ⚠️ 2026-12-16：「玩家」= 快速（只 ping 一次）；「玩家详情」= 慢几秒，
+           *   加查血量/饱食/经验/脚下方块/有没有在动（问"他在干嘛"时用）✓ */
+          const detail = what === '玩家详情';
           /* ⚠️⚠️ 2026-12-05 加降级（用户：「**之前能直接查到的数据通道要留着，更稳定**」）——
            *
            *   桥接（`dsh_mc_bridge`）要服务端装着 mod 才通；它挂了不等于服务器关了，
@@ -15497,46 +15659,161 @@ if (privateWork.isWorkChat(event)) return false;
            *   ⚠️ 两套都挂了才说"没看到"，而且必须说清"没看到 ≠ 服务器关了" ✗ 别顺着答关了
            */
           try {
+            const t1 = Date.now();
             const p = await b.ping();
             const list = p.players ?? [];
             if (!list.length) return `现在服务器里一个人都没有（世界 ${p.world ?? '?'}，${p.modCount ?? '?'} 个模组）。`;
-            /* ⚠️ 2026-12-05 加：桥接只给坐标、**不给进服时间**（`/ping` 的玩家字段就
-             *   name/x/y/z/yaw/pitch/dim/hand，mod 也没有日志端点）⇒ 自己攒一份"第一次看到"。
-             *   ⚠️ 措辞是「我看他挂着 X 分钟」，**不是**「他上线 X 分钟」—— 她不查的时候不记，
-             *      实际可能更久；第一次看到的人干脆不给数字 ✓（见 `src/mc-presence.js`）*/
-            let seen = {};
-            let presenceText = () => '';
+            /* ⚠️⚠️⚠️ 2026-12-16 改（用户截图：她先说「有人在线才五分钟」，紧接着又说
+             *   「账号都挂了两百多小时了」——**同一个人两套时长打架**）——
+             *
+             *   真因：这里有**两套**在线时长：
+             *     · `sessions.js`：每 60 秒轮询名单、记 `since`（提示词里的【在线时长】就是它）✓
+             *     · `mc-presence.js`（我 12-05 加的）：只记"我第一次调看服务器看到他"的时间，
+             *       **中间没人调 `看服务器` 就一直不更新** ⇒ 12-05 的 first 到 12-16 成了
+             *       「我看他挂着 255 小时 23 分钟了」✗（实测值就是这个）
+             *   ⇒ 统一用 `sessions` 的 `since`（同源，不再打架）；没记录就不显示时长（别猜）✓ */
+            let sinceMap = {};
             try {
-              const mp = await import('./mc-presence.js');
-              seen = mp.notePresence(list.map((pl) => String(pl.name ?? '')));
-              presenceText = mp.presenceText;
-            } catch { /* 记不下来不影响这次回答 */ }
+              const ss = await import('./sessions.js');
+              sinceMap = ss.sessionsStatus?.()?.since ?? {};
+            } catch { /* 没记录就不显示时长 */ }
+            const nowMs = Date.now();
+            const onlineFor = (name) => {
+              const t = Number(sinceMap[String(name)] ?? 0) || 0;
+              if (!t) return '';
+              const mins = Math.max(0, Math.round((nowMs - t) / 60000));
+              return mins < 1 ? '　（在线不到 1 分钟）' : `　（在线约 ${mins} 分钟）`;
+            };
+            /* ⚠️⚠️⚠️ 2026-12-16 加（用户：「**问玩家在干嘛时能不能回复更多有效信息**」）——
+             *   原来只有「坐标 / 维度 / 手持 / 在线时长」⇒ 她答"他在干嘛"只能说"看不出来" ✗
+             *   ⇒ 新开「玩家详情」：再补三样**实测**信息 ——
+             *     ① 脚下方块（桥接 `/state`）
+             *     ② 血量 / 饱食 / 经验等级（面板控制台 `data get entity` 读 NBT）
+             *     ③ 这段间隔里有没有位移 —— 在走动，还是站着不动（挂机）
+             *   ⚠️ 全是「拿得到就写、拿不到就不写」，每一步 try 包起来，绝不瞎编 ✓
+             *   ⚠️ 每一步都要 1.7~2 秒（面板 MCP 慢、桥接 ping 也 1~2 秒）⇒
+             *      **只在「玩家详情」做**；普通「玩家」保持快（只 ping 一次）✓ */
+            let footBlocks = {};
+            let nbtInfo = {};
+            let p2 = null;
+            let moveSecs = 0;
+            if (detail) {
+            try {
+              for (const pl of list) {
+                try {
+                  const bx = Math.floor(Number(pl.x ?? 0));
+                  const by = Math.floor(Number(pl.y ?? 0)) - 1;
+                  const bz = Math.floor(Number(pl.z ?? 0));
+                  const st0 = await b.block(bx, by, bz, pl.dim);
+                  if (st0?.block) footBlocks[String(pl.name ?? '')] = String(st0.block).replace(/^minecraft:/, '');
+                } catch {}
+              }
+            } catch {}
+
+            /* ② 玩家状态：走桥接 `/exec` 跑 `data get entity <名> <字段>` ——
+             *   ⚠️ 实测（2026-12-16）：**`/exec` 的 `result` 就是 `data get` 的返回值**
+             *   （Health→20 / foodLevel→20 / XpLevel→687087）⇒ 不用面板、不用读被 C2ME 刷屏的日志 ✓
+             *   一次 `/exec` 批量十几条命令只要 ~1.7 秒；比"面板 3 条命令 + 5 次读日志"快 10 倍 ✓
+             *   ⚠️ 只取能变成数字的字段（字符串/复合标签返回 0，取不到就不写） */
+            try {
+              const cmds = [];
+              for (const pl of list) {
+                const nm = String(pl.name ?? '');
+                if (!nm) continue;
+                for (const f of ['Health', 'foodLevel', 'XpLevel', 'Sleeping', 'Air', 'Fire']) {
+                  cmds.push(`data get entity ${nm} ${f}`);
+                }
+              }
+              if (cmds.length) {
+                const rEx = await b.exec(cmds, { console: true });
+                for (const it of rEx?.results ?? []) {
+                  const m = /^data get entity (\S+) (\S+)$/.exec(String(it?.cmd ?? ''));
+                  if (!m) continue;
+                  const [, nm, field] = m;
+                  const v = Number(it?.result);
+                  if (!Number.isFinite(v)) continue;
+                  const o = (nbtInfo[nm] ??= {});
+                  if (field === 'Health') o.health = v;
+                  else if (field === 'foodLevel') o.food = v;
+                  else if (field === 'XpLevel') o.xp = v;
+                  else if (field === 'Sleeping') o.sleep = v;
+                  else if (field === 'Air') o.air = v;
+                  else if (field === 'Fire') o.fire = v;
+                }
+              }
+            } catch { /* 拿不到状态就少写那几项 */ }
+
+            const t2 = Date.now();
+            try { p2 = await b.ping(); } catch {}
+            moveSecs = Math.max(1, Math.round((t2 - t1) / 1000));
+            } /* 结束 if (detail) */
+
+            const moveText = (pl) => {
+              if (!p2) return '';
+              const q = (p2.players ?? []).find((x) => String(x.name) === String(pl.name));
+              if (!q) return '';
+              const dist = Math.hypot(
+                Number(q.x) - Number(pl.x),
+                Number(q.y) - Number(pl.y),
+                Number(q.z) - Number(pl.z),
+              );
+              return dist < 0.6
+                ? `没怎么动（${moveSecs} 秒内位移不到 1 格，可能在站着或挂机）`
+                : `在动（${moveSecs} 秒走了约 ${dist.toFixed(1)} 格）`;
+            };
+
             const lines = list.map((pl) => {
               const cx = Number(pl.x ?? 0), cy = Number(pl.y ?? 0), cz = Number(pl.z ?? 0);
-              return `· ${pl.name}（${cx.toFixed(1)}, ${cy.toFixed(1)}, ${cz.toFixed(1)}）`
+              const nm = String(pl.name ?? '');
+              let line = `· ${nm}（${cx.toFixed(1)}, ${cy.toFixed(1)}, ${cz.toFixed(1)}）`
                 + (pl.dim && pl.dim !== 'minecraft:overworld' ? ` 在 ${pl.dim}` : '')
                 + (pl.hand ? `　手上：${bare(pl.hand)}` : '')
-                + presenceText(seen[String(pl.name ?? '')]);
+                + onlineFor(nm);
+              const ex = [];
+              const nb = nbtInfo[nm] || {};
+              if (nb.health != null) ex.push(`血量 ${nb.health}`);
+              if (nb.food != null) ex.push(`饱食 ${nb.food}/20`);
+              if (nb.xp != null) ex.push(`经验等级 ${nb.xp}`);
+              if (nb.sleep) ex.push('在睡觉');
+              if (nb.fire > 0) ex.push(`身上有火（${nb.fire}）`);
+              if (nb.air != null && nb.air < 300) ex.push(`水下憋气 ${nb.air}/300`);
+              if (footBlocks[nm]) ex.push(`脚下：${footBlocks[nm]}`);
+              const mv = moveText(pl);
+              if (mv) ex.push(mv);
+              if (ex.length) line += `\n    ${ex.join('｜')}`;
+              return line;
             });
-            return `现在 ${list.length} 个人在线（世界 ${p.world ?? '?'}）：\n${lines.join('\n')}`;
+            let out = `现在 ${list.length} 个人在线（世界 ${p.world ?? '?'}）：\n${lines.join('\n')}`;
+            if (detail) {
+              out += '\n⚠️ 上面全是实测：位置 / 手持 / 在线时长 / 血量 / 饱食 / 经验 / 脚下方块 / 有没有在动。'
+                + '问"他在干嘛"就照这些说；**没写的那些（在挖什么、在想什么）就是不知道，别编** ✓';
+            } else {
+              out += '\n（这是**快查**。要看"他在干嘛"的细节 —— 血量 / 饱食 / 经验 / 脚下 / 有没有在动 —— 用「玩家详情」再查一次）';
+            }
+            return out;
           } catch (eBr) {
             const d = await queryServer(config.status?.host, (config.status?.cacheSeconds ?? 300) * 1000)
               .catch(() => null);
             if (d?.ok && d.online) {
               const { online, max, names } = d.players ?? {};
               const list = (names ?? []).filter(Boolean);
-              /* ⚠️ 这条通道也记一次「第一次看到」—— 否则桥接挂着的那段时间她照样能报人名，
-               *   但时长会从桥接恢复那一刻重新开始算，等于白攒 ✓ */
-              let seenD = {};
-              let ptext = () => '';
+              /* ⚠️ 2026-12-16：同样改用 `sessions.js` 的实测 `since`（见上面那段注释）——
+               *   原来这里也调 `mc-presence`，同样会出现"挂着几百小时" ✗ */
+              let sinceD = {};
               try {
-                const mp = await import('./mc-presence.js');
-                seenD = mp.notePresence(list);
-                ptext = mp.presenceText;
-              } catch { /* 记不下来不影响 */ }
+                const ss = await import('./sessions.js');
+                sinceD = ss.sessionsStatus?.()?.since ?? {};
+              } catch { /* 没记录就不显示时长 */ }
+              const nowD = Date.now();
+              const durD = (name) => {
+                const t = Number(sinceD[String(name)] ?? 0) || 0;
+                if (!t) return '';
+                const mins = Math.max(0, Math.round((nowD - t) / 60000));
+                return mins < 1 ? '（在线不到 1 分钟）' : `（在线约 ${mins} 分钟）`;
+              };
               return `（桥接这会儿连不上，走的是对外状态查询，所以只有名字、没有坐标）\n`
                 + (list.length
-                  ? `现在 ${online ?? list.length}/${max ?? '?'} 人在线：${list.map((n) => n + ptext(seenD[n])).join('、')}`
+                  ? `现在 ${online ?? list.length}/${max ?? '?'} 人在线：${list.map((n) => n + durD(n)).join('、')}`
                   : `现在 ${online ?? '?'}/${max ?? '?'} 人在线（服务器没给名单）`);
             }
             return `（桥接和对外查询这会儿都连不上 —— 这是**没看到**，不代表服务器关了。照实说"我这儿一时连不上"）`;
@@ -19433,7 +19710,11 @@ const _tailLateStatic = [];
      *   A = "某个 AI 对话或群聊机器人的后台界面"、B = "后台/调试界面。画面从上到下分为几个区域…"）
      *   ⇒ 后面 1.6 万字每轮全废 ⇒ 命中率被钉在 83% ✗
      *   ⇒ 改到 `_tailLoose` **之后**（`_tailDyn` 的最后一项），让它后面只剩本来每轮都变的 ctx ✓ */
-    const _visionLate = vision ? String(vision) : '';
+    /* ⚠️⚠️ 2026-12-20：`_visionLate` 不再往 system 尾巴里塞了 —— 视觉识别结果统一拼到
+     *   **当前那条 user 消息末尾**（见 messages 建好后的 append）✓
+     *   放在 `_tailDyn` 里会随动态段被切到 history 之前（msgs=163 时隔着 160 条历史），
+     *   模型说"没有视觉识别结果段落" ✗ */
+    const _visionLate = '';
     // ⚠️⚠️ 2026-09-17 修（<主人> 截图：「@saki 找到药了吗」→ 她答「什么药啊，你哪不舒服了」）：
     //    二级剧情的接线一直是**单向**的 —— 群友的话会记进剧情，
     //    但**剧情从来没进过她的聊天提示词**。所以群友顺着剧情追问时，她完全不知道在说什么。
@@ -21437,10 +21718,7 @@ const _tailLateStatic = [];
       }
       /* 固定槽之后才放"有条件才出现"的裸段 —— 它们再怎么变也顶不到槽 ✓ */
       if (_tailLoose.length) _tailDyn.push(..._tailLoose);
-      /* ⚠️ 识图段放**最后**（见上面 `_visionLate` 那段注释）——
-       *   识别结果是"先占位后补全"的，同一张图两轮描述就不一样，
-       *   它后面本来只剩每轮必变的 ctx，所以放这儿最便宜 ✓ */
-      if (_visionLate) _tailDyn.push(`\n${_visionLate}\n`);
+      /* ⚠️⚠️ 2026-12-20：识图段不再放这里（改放当前 user 消息末尾，见 `_visionLate` 那里注释） */
       for (const p of _tailDyn) {
         const r = rankOf(p);
         if (r >= 0) _dynLate.push([r, p]);

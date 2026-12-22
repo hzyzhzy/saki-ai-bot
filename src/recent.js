@@ -21,6 +21,7 @@ import { config, ROOT, CONFIG_FILE, stateDir, peersFor } from './config.js';
 import { log } from './log.js';
 import * as persona from './persona.js';
 import { castRoleOf } from './knowledge.js';
+import * as visionCache from './vision-cache.js';
 
 /** group_id -> [{ name, userId, text, at, atMe, time }] */
 const store = new Map();
@@ -1108,6 +1109,22 @@ export function contextText(groupId, excludeText = '', excludeIds = [], opts = {
     //    （用户截图那次就是这个：`@她 @一个小阿萨 他说的` → 她答「哪个他…名字呢」✗）。
     const atWho =
       Array.isArray(m.atNames) && m.atNames.length ? `[@了${m.atNames.join('、')}] ` : '';
+    /* ⚠️⚠️⚠️ 2026-12-20 加（用户：「**不是末尾，是图片在历史的哪里就拼到哪里**」）——
+     *   这条消息带了图、而且 visionCache 里有识图描述 ⇒ 描述**直接接在这一行后面**
+     *   （图片在聊天记录里在哪一行，描述就在哪一行）✓
+     *   以前是另拼一段「群里早前发过的图」塞在末尾，跟消息对不上位置 ✗ */
+    if (Array.isArray(m.imageFiles) && m.imageFiles.length) {
+      try {
+        const _imgs = visionCache.cachedDescriptions(m.imageFiles);
+        if (_imgs.length) {
+          const _d = _imgs
+            .map((c) => String(c.desc ?? '').replace(/\s+/g, ' ').trim().slice(0, 500))
+            .filter(Boolean)
+            .join(' / ');
+          if (_d) body += `（图里：${_d}）`;
+        }
+      } catch { /* 拿不到描述就照旧，仅有占位符 */ }
+    }
     /* ⚠️ 2026-11-27：**QQ 号只在重名时才带** —— 原来每条都挂 `(10000004)`，
      *   10 个字省下来就是一段话；真重名了（两个"Anon"）才加号区分 ✓ */
     lines.push(`${who}${m.name}${m.__needId ? id : ""}（${when}）${at}${atWho}${body}`);

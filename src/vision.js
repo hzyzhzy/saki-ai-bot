@@ -20,7 +20,7 @@ import { log } from './log.js';
 import { record as recordSpend } from './spend.js';
 /* ⚠️ 2026-11-30：识图**完全跟随 providers**（用户要求）—— 用和聊天同一条链，
  *   不再自己配 model / baseURL。⚠️ llm.js 不 import vision.js ⇒ 无循环 ✓ */
-import { providerChain } from './llm.js';
+import { providerChain, llmFetch } from './llm.js';
 
 /** 各模型的推荐参数：推理模型要给足 token，不然回答会被思考过程挤掉 */
 const VISION_MODELS = {
@@ -373,7 +373,9 @@ export async function describeImageDetailed(image, opts = {}) {
     if (config.vision?.thinking === false || ps?.reasoning === false) bdy.thinking = { type: 'disabled' };
     else delete bdy.thinking;
     try {
-      const r = await fetch(`${String(bURL).replace(/\/+$/, '')}/chat/completions`, {
+      /* ⚠️⚠️ 2026-12-22：走 `llmFetch`（本机地址强制直连；原来的裸 fetch 会被全局 proxy dispatcher 带去 7890，
+       *   打 `http://[::1]:18825` 的网关就变成 502 Bad Gateway ⇒ 识图全挂 ✗）*/
+      const r = await llmFetch(`${String(bURL).replace(/\/+$/, '')}/chat/completions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${bKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(bdy),

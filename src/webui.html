@@ -747,12 +747,13 @@ body.dark .mch-card{background:var(--card)}
       <p class="hint">
         <b>工作模式用的模型</b>：只影响<b>这个号的私聊工作模式</b>（agent 说话 / 干活那一侧），
         跟日常聊天那个模型<b>分开</b>，互不影响。<br>
-        ⚠️ 站点和 key 直接用<b>已经存过的</b> —— 这里只要选「哪个站 + 哪个模型」；
+        ⚠️ 站点和 key 直接用<b>已经存过的</b> —— 这里只要选「哪个站 + 哪个模型 + 思考模式」；
         不选就是<b>跟日常一样</b>。
       </p>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <select id="pw-ai-station" style="min-width:210px" onchange="pwFillModels()"></select>
-        <select id="pw-ai-model" style="min-width:190px"></select>
+        <select id="pw-ai-model" style="min-width:190px" onchange="pwFillEfforts()"></select>
+        <select id="pw-ai-effort" style="min-width:150px" title="思考模式（reasoning effort）"></select>
         <button class="act" onclick="pwSaveAi()">保存</button>
         <button class="ghost" onclick="pwResetAi()">跟日常一样</button>
         <span class="msg" id="msg-pw-ai"></span>
@@ -4142,7 +4143,8 @@ function pwFriendTable(d) {
       // ⚠️ 2026-10-16 用户：「**有点乱了 ⇒ 加一下分割线**」——
       //    名字 / QQ 归上面，进度那几行用**一条虚线**隔开（一眼分清"人"和"进度"）✓
       + "<div style=\"margin-top:6px;padding-top:6px;border-top:1px dashed #3a3a4a\">"
-      + (st || busy ? "<div class=\"hint\">" + (busy ? "🔧 " : "") + esc(st || "") + "</div>" : "")
+      + (f.dshBusy || st || busy ? "<div class=\"hint\">" + (f.dshBusy ? "🔧 在做（队长正在处理…）" : (busy ? "🔧 " : "") + esc(st || "")) + "</div>" : "")
+      + (f.note ? "<div class=\"hint\">" + esc(f.note) + "</div>" : "")
       // ⚠️ 2026-10-16：「最近对话时间」——一眼看出谁刚说过话（排序也是按它）✓
       + (f.talkAt ? "<div class=\"hint\">" + esc(pwAgo(f.talkAt)) + "</div>" : "")
       + (arts.length ? "<div class=\"hint\">产物（" + arts.length + "）：" + esc(arts.map((a) => a.name).join("、")) + "</div>" : "")
@@ -4321,7 +4323,7 @@ setInterval(async () => {
     box.innerHTML = pwFriendTable(d);
     filterPwFriends();
   } catch {}
-}, 30000);
+}, 5000);
 
 /**
  * ⚠️ 2026-10-16 加（用户：「再加一个**手动立刻发送产物**按钮」）——
@@ -4408,6 +4410,7 @@ async function saveWorkCfg() {
 /* ⚠️⚠️⚠️ 2026-10-27 加（用户：「**再加一个私聊工作模式使用的模型的选项，和日常主模型隔离开**」）——
    只选「站点 + 模型」，**key 和地址都用已经存过的**，不让人重填 ✓ */
 let pwAiStations = [];
+let pwAiEfforts = {};
 
 async function pwLoadAi() {
   const sel = $('pw-ai-station');
@@ -4419,6 +4422,7 @@ async function pwLoadAi() {
     return;
   }
   pwAiStations = Array.isArray(r.stations) ? r.stations : [];
+  pwAiEfforts = r.effortsByModel && typeof r.effortsByModel === 'object' ? r.effortsByModel : {};
   sel.innerHTML =
     '<option value="">（跟日常一样）</option>' +
     pwAiStations
@@ -4427,35 +4431,55 @@ async function pwLoadAi() {
   const cur = r.current;
   if (cur && cur.baseURL) {
     sel.value = cur.baseURL;
-    pwFillModels(cur.model);
+    pwFillModels(cur.model, cur.reasoningEffort || '');
   } else {
-    pwFillModels('');
+    pwFillModels('', '');
   }
   if (now) {
+    const effTxt = cur && cur.reasoningEffort ? ` · 思考 ${cur.reasoningEffort}` : '';
     now.textContent =
       cur && cur.model
-        ? `现在：${cur.model}（${cur.baseURL}）`
+        ? `现在：${cur.model}（${cur.baseURL}）${effTxt}`
         : `现在：跟日常一样（${r.defaultModel || '默认'}）`;
   }
 }
 
-function pwFillModels(pick) {
+function pwFillModels(pick, pickEffort = '') {
   const st = $('pw-ai-station');
   const m = $('pw-ai-model');
   if (!st || !m) return;
   const s = pwAiStations.find((x) => x.baseURL === st.value);
   if (!s) {
     m.innerHTML = '<option value="">（跟日常一样）</option>';
+    pwFillEfforts('');
     return;
   }
   m.innerHTML = s.models.map((x) => `<option value="${x}">${x}</option>`).join('');
   if (pick && s.models.includes(pick)) m.value = pick;
+  pwFillEfforts(pickEffort);
+}
+
+/** 思考模式（reasoningEffort）—— 选项来自 DSH 0.3 模型目录里这个模型支持的 effort */
+function pwFillEfforts(pick = '') {
+  const m = $('pw-ai-model');
+  const ef = $('pw-ai-effort');
+  if (!m || !ef) return;
+  const model = m.value || '';
+  const opts = (pwAiEfforts && Array.isArray(pwAiEfforts[model]) && pwAiEfforts[model].length)
+    ? pwAiEfforts[model]
+    : ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
+  ef.innerHTML =
+    '<option value="">默认（模型自带）</option>' +
+    opts.map((x) => `<option value="${x}">思考 · ${x}</option>`).join('');
+  const want = pick || (ef.value || '');
+  if (want && opts.includes(want)) ef.value = want;
 }
 
 async function pwSaveAi() {
   const el = $('msg-pw-ai');
   const baseURL = $('pw-ai-station')?.value || '';
   const model = $('pw-ai-model')?.value || '';
+  const effort = $('pw-ai-effort')?.value || '';
   if (!baseURL || !model) {
     flash(el, false, '两个都要选（不想设就点右边「跟日常一样」）');
     return;
@@ -4464,13 +4488,13 @@ async function pwSaveAi() {
   const r = await api('/api/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ privateWork: { ai: { baseURL, model } } }),
+    body: JSON.stringify({ privateWork: { ai: { baseURL, model, ...(effort ? { reasoningEffort: effort } : {}) } } }),
   }).catch((e) => ({ ok: false, error: e.message }));
   if (!r || !r.ok) {
     flash(el, false, '没成功：' + (r?.error || '看看服务端日志'));
     return;
   }
-  flash(el, true, `已保存：${model}`);
+  flash(el, true, `已保存：${model}${effort ? ' · 思考 ' + effort : ''}`);
   await pwLoadAi();
 }
 

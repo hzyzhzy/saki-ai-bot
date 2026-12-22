@@ -88,6 +88,10 @@ const INJECT_CHARS = 3000;
 const MAX_LEN = 140;
 
 const W = () => (config.ownerRecent && typeof config.ownerRecent === 'object' ? config.ownerRecent : {});
+// 工作号不参与主人近况/印象的读写（否则接单聊的价格、动画需求会串到 Saki 日记里）
+const isWorkAccount = () => {
+  try { return config?.privateWork?.enable === true; } catch { return false; }
+};
 
 /** 攒着还没总结的原始话（落盘 —— 重启很频繁，只放内存几乎攒不够） */
 let buf = [];
@@ -133,6 +137,7 @@ function aboutOwner(text) {
  * ⚠️ 只在他本人说话时调 —— 调用方（`bot.js`）已经用 `config.ownerQQ` 判过了 ✓
  */
 export function noteOwnerTalk(text, { source = '' } = {}) {
+  if (isWorkAccount()) return false;
   if (W().enable === false) return false; // ⚠️ 只有配置里**显式关掉**才不记（默认开 ✓）
   const t = String(text ?? '').trim();
   if (!t || t.length < 4) return false;
@@ -321,6 +326,7 @@ export function search(keyword, { limit = 12, maxChars = 1500 } = {}) {
  * @returns {number} 删了几条
  */
 export function dropWindow(from, to = Date.now()) {
+  if (isWorkAccount()) return 0;
   const md = readOwner();
   if (!md) return 0;
   const { head, items, tail } = parseBlock(md);
@@ -389,6 +395,7 @@ export function ensureBlock() {
  * @returns {Promise<number>} 新增了几条
  */
 export async function maybeSummarize({ force = false, ask = null } = {}) {
+  if (isWorkAccount()) return 0;
   if (!force && !shouldSummarize()) return 0;
   /* ⚠️⚠️⚠️ 2026-11-28 定案：**大事总结留在窗口里（6 小时一次），跨场景的即时性另做一层**——
    *
@@ -575,6 +582,7 @@ export function noteRaised(index) {
  * @returns {Promise<{removed:number, why:string, texts:string[]}>}
  */
 export async function judgeAndFix(said, { ask = null } = {}) {
+  if (isWorkAccount()) return false;
   const text = String(said ?? '').trim();
   if (!text || text.length < 2) return { removed: 0, why: '', texts: [] };
   const items = list(); // ⚠️ 顺带把过期的清一遍 ✓
@@ -688,6 +696,7 @@ export async function judgeAndFix(said, { ask = null } = {}) {
  * 留着这个函数是因为 `index.js` 还按时调它（返回总条数，方便看增长）。
  */
 export function sweep() {
+  if (isWorkAccount()) return;
   const n = (() => {
     try {
       return parseBlock(readOwner()).items.length;
@@ -818,6 +827,7 @@ const IMP_SYS = [
  * @returns {Promise<boolean>} 真的重写了吗
  */
 export async function refreshImpression({ force = false, ask = null } = {}) {
+  if (isWorkAccount()) return false;
   if (!force && !shouldRefreshImpression()) return false;
   // ⚠️ 2026-11-28：同样只在观察时段里跑（它要把最近 60 条往事 + 旧印象整段喂给模型）
   if (!force && quietBlockReason({ force: false })) return false;

@@ -2546,7 +2546,9 @@ export function peersFor(groupId) {
   const gid = String(groupId ?? '').trim();
   if (!gid) return [];
   const p = config.groupParams?.[gid]?.peers;
-  return Array.isArray(p) ? p.map(String) : [];
+  return Array.isArray(p)
+    ? [...new Set(p.map((x) => String(x ?? '').trim()).filter((x) => /^\d{5,12}$/.test(x)))]
+    : [];
 }
 
 /**

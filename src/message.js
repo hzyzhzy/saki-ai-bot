@@ -74,14 +74,137 @@ function unescapeCQ(s) {
  */
 export function stripPlaceholders(text) {
   return String(text ?? '')
-    .replace(/\[(图片|表情包|QQ表情|语音|视频|文件:[^\]]*)\]/g, ' ')
+    // 带参占位符（[QQ表情:赞] / [表情包:xx] / [位置:…] / [名片:…] / [合并转发]）也算占位符；
+    // [分享:…] 带标题/链接是真实内容，不在这里剥
+    .replace(/\[(?:图片|表情包|QQ表情|语音|视频|文件|位置|名片|戳一戳|合并转发)(?:[:：][^\]]*)?\]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 /** 这段内容里有没有图片/表情（用于判断要不要走图片话术） */
 export function hasMediaPlaceholder(text) {
-  return /\[(图片|表情包|QQ表情)\]=?/.test(String(text ?? ''));
+  return /\[(?:图片|表情包|QQ表情)(?:[:：][^\]]*)?\]/.test(String(text ?? ''));
+}
+
+/**
+ * 2026-12-17：分享卡（QQ 小程序 / B站视频 / 新闻 / 音乐 / structmsg…）解析成人话。
+ * 之前 json/xml 只用一个正则抠 title/desc（B站卡只剩「[分享:哔哩哔哩｜标题]」、**丢链接**），
+ * DSH 看不到是什么卡片也打不开。现在把 meta.detail_1 / meta.news / meta.music 等里的
+ * 标题、简介、来源、qqdocurl/jumpUrl/url 都取出来。
+ */
+function _xmlDecode(s) {
+  return String(s ?? '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+    .trim();
+}
+function _cardOneLine(s, max = 200) {
+  return String(s ?? '')
+    .replace(/\[(?:QQ小程序|分享|哔哩哔哩|链接)\]\s*/g, '')
+    .replace(/[\[\]\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+function _cardFromXml(raw) {
+  const pick = (tag) => {
+    const m = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i').exec(raw);
+    return m ? _xmlDecode(m[1]) : '';
+  };
+  const source = pick('sourcename') || pick('sourcename') || pick('provider') || pick('appname') || '';
+  const title = pick('title') || pick('brief') || '';
+  const desc = pick('summary') || pick('desc') || '';
+  const url = pick('url') || pick('jumpurl') || pick('qqdocurl') || '';
+  return { source:_cardOneLine(source, 30), title:_cardOneLine(title, 120), desc:_cardOneLine(desc, 200), url:_cardOneLine(url, 300) };
+}
+/** 解析 json/xml/share/music 等卡片 → { source, title, desc, url } */
+export function cardInfo(seg) {
+  const type = String(seg?.type ?? '').toLowerCase();
+  const d = seg?.data ?? {};
+  if (type === 'xml') {
+    const raw = typeof d.data === 'string' ? d.data : typeof d.raw === 'string' ? d.raw : '';
+    if (raw.trim()) return _cardFromXml(raw);
+  }
+  if (type === 'share' || type === 'music') {
+    return {
+      source: _cardOneLine(d.tag || d.source || d.from || (type === 'music' ? (d.type === 'custom' ? '音乐' : '音乐') : ''), 30),
+      title: _cardOneLine(d.title || d.name || '', 120),
+      desc: _cardOneLine(d.desc || d.content || d.summary || d.singer || '', 200),
+      url: _cardOneLine(d.url || d.jumpUrl || d.jump_url || d.audio || d.musicUrl || '', 300),
+    };
+  }
+  if (type === 'location') {
+    return { source:'', title:_cardOneLine(d.title || d.name || '位置', 80), desc:_cardOneLine(d.address || d.content || '', 120), url:'' };
+  }
+  let raw = d.data ?? d.raw ?? d;
+  let root = raw;
+  for (let i = 0; i < 2 && typeof root === 'string'; i++) {
+    const s = String(root).trim();
+    if (!s) return { source:'', title:'', desc:'', url:'' };
+    if (s.startsWith('{') || s.startsWith('[')) {
+      try { root = JSON.parse(s); } catch { return _cardFromXml(s); }
+    } else return _cardFromXml(s);
+  }
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return { source:'', title:'', desc:'', url:'' };
+  const meta = root.meta && typeof root.meta === 'object' && !Array.isArray(root.meta) ? root.meta : null;
+  let node = root;
+  if (meta) {
+    for (const k of ['detail_1', 'detail', 'news', 'music', 'video', 'mannounce']) {
+      if (meta[k] && typeof meta[k] === 'object' && !Array.isArray(meta[k])) { node = meta[k]; break; }
+    }
+    if (node === root) {
+      const ks = Object.keys(meta);
+      if (ks.length && meta[ks[0]] && typeof meta[ks[0]] === 'object') node = meta[ks[0]];
+    }
+  }
+  const str = (o, keys) => {
+    for (const k of keys) {
+      const v = o?.[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  };
+  const app = String(root.app ?? '');
+  const isMini = /miniapp/i.test(app) || !!node?.appid || !!node?.appType || !!node?.qqdocurl;
+  const source = str(root, ['desc', 'source', 'tag', 'appName']) || str(node, ['tag', 'sourceName', 'source', 'appName']) || (isMini ? '小程序' : '');
+  let title = str(node, ['title', 'name']) || str(root, ['title', 'prompt']);
+  if (title === root.desc && source === root.desc) title = '';
+  let desc = str(node, ['desc', 'summary', 'brief', 'subtitle', 'content']) || str(root, ['summary', 'subtitle', 'content']);
+  if (!desc && root.desc && root.desc !== source) desc = String(root.desc);
+  if (desc === title) desc = '';
+  // B站/小程序卡常见：detail_1.title 写的是平台名「哔哩哔哩」，真正标题在 desc 里
+  if (title && source && title === source) {
+    if (desc) { title = desc; desc = ''; }
+  }
+  if (!title && desc) { title = desc; desc = ''; }
+  let url = str(node, ['qqdocurl', 'jumpUrl', 'jump_url', 'url', 'musicUrl', 'audioUrl', 'videoUrl'])
+    || str(root, ['qqdocurl', 'jumpUrl', 'jump_url', 'url']);
+  if (!url || source === '哔哩哔哩' || /bilibili|b23\.tv/i.test(app)) {
+    const hit = JSON.stringify(node).match(/https?:\/\/[^"'\\\s]+/g) || JSON.stringify(root).match(/https?:\/\/[^"'\\\s]+/g) || [];
+    const bili = hit.find((u) => /b23\.tv|bilibili\.com|bili2233\.cn/i.test(u));
+    if (bili) url = bili;
+  }
+  return {
+    source: _cardOneLine(source, 30),
+    title: _cardOneLine(title, 120),
+    desc: _cardOneLine(desc, 200),
+    url: _cardOneLine(url, 300),
+  };
+}
+/** 卡片 → `[分享:来源｜标题｜简介｜链接]`（保持 `[分享:` 前缀，兼容知识库剥离正则） */
+export function cardText(seg) {
+  try {
+    const c = cardInfo(seg);
+    const parts = [c.source, c.title, c.desc, c.url].filter(Boolean);
+    return parts.length ? `[分享:${parts.join('｜')}]` : '[分享]';
+  } catch {
+    return '[分享]';
+  }
 }
 
 /** 取出纯文本内容（@ 和图片等会被替换成占位或忽略） */
@@ -155,13 +278,38 @@ export function extractText(segments, { atPlaceholder = '', atNameOf = null } = 
         parts.push('[转发节点]');
         break;
       case 'json':
-      case 'xml': {
-        // 分享卡片。能抠出标题和简介就抠，抠不到就算了。
-        const d = seg.data?.data ?? seg.data ?? '';
-        const title = String(d).match(/"title"\s*:\s*"([^"]{2,60})"/)?.[1];
-        const desc = String(d).match(/"desc"\s*:\s*"([^"]{2,80})"/)?.[1];
-        if (title) parts.push(`[分享:${title}${desc ? `｜${desc}` : ''}]`);
-        else parts.push('[分享]');
+      case 'xml':
+      case 'share':
+      case 'music':
+        // 2026-12-17：分享卡/小程序卡（B站视频卡、新闻、音乐等）——来源｜标题｜简介｜链接
+        parts.push(cardText(seg));
+        break;
+      case 'mface':
+      case 'bface':
+      case 'marketface': {
+        const nm = String(seg.data?.summary ?? seg.data?.name ?? seg.data?.text ?? '').trim();
+        parts.push(nm ? `[表情包:${nm.slice(0, 12)}]` : '[表情包]');
+        break;
+      }
+      case 'location': {
+        const nm = _cardOneLine(seg.data?.title || seg.data?.name || '位置', 40);
+        const addr = String(seg.data?.address ?? '').trim();
+        parts.push(`[位置:${nm}${addr ? `（${_cardOneLine(addr, 60)}）` : ''}]`);
+        break;
+      }
+      case 'contact': {
+        parts.push(`[名片:${_cardOneLine(seg.data?.nickname || seg.data?.name || seg.data?.qq || '', 30)}]`);
+        break;
+      }
+      case 'dice':
+        parts.push('[骰子]');
+        break;
+      case 'rps':
+        parts.push('[猜拳]');
+        break;
+      case 'markdown': {
+        const t = String(seg.data?.content ?? seg.data?.text ?? '').trim();
+        if (t) parts.push(t.slice(0, 500));
         break;
       }
       case 'poke':

@@ -295,7 +295,9 @@ export function backgroundBlock(list, originOf = null) {
     } catch {
       origin = '';
     }
-    const desc = String(x.desc ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    /* ⚠️ 2026-12-20：300 → 500 —— 那张商品截图描述 483 字，截到 300 正好把「¥100.00」「成交价」切在
+     *   外面（"原神 米提亚"还在）⇒ 她只能看见假发，看不到价格。放宽到 500 能包住整段 ✓ */
+    const desc = String(x.desc ?? '').replace(/\s+/g, ' ').trim().slice(0, 500);
     return `· ${origin ? origin + '：' : ''}${desc}`;
   });
   /* ⚠️⚠️⚠️ 2026-11-24 再改（用户：「**还是看不到历史里的图**」）——

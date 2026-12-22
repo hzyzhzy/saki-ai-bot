@@ -9,6 +9,7 @@
  *   - 改完热重载，不用重启机器人
  */
 import { createServer } from 'node:http';
+import { resolveDshBase } from './dsh-base.js';
 import { Agent, fetch as undiciFetch } from 'undici';
 
 /**
@@ -32,11 +33,12 @@ import { Agent, fetch as undiciFetch } from 'undici';
  */
 const localAgent = new Agent();
 const localFetch = (url, opts = {}) => undiciFetch(url, { ...opts, dispatcher: localAgent });
-import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, unlinkSync, statSync, copyFileSync, openSync, readSync, closeSync } from 'node:fs';
-import { join, extname, basename } from 'node:path';
+import { readFileSync, writeFileSync, appendFileSync, readdirSync, existsSync, mkdirSync, unlinkSync, statSync, copyFileSync, openSync, readSync, closeSync, realpathSync, renameSync } from 'node:fs';
+import { join, extname, basename, relative as pathRelative, isAbsolute, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import yaml from 'js-yaml';
+import { isSendOk } from './failed-turns.js';
 
 import { config, reloadConfig, validate, ROOT, CONFIG_FILE, KNOWLEDGE_DIR, knowledgePrivateDir, paramsFor, personaDir, personaId, ACCOUNT, SHARED_SECTIONS, stateDir } from './config.js';
 // ⚠️ 2026-10-07 多 QQ 号：账号目录（`accounts/<QQ>.yml`）的读写都走它。
@@ -523,14 +525,16 @@ function migrateToAccounts(qq) {
   }
   out.mainAccount = String(qq);
   const ordered = { mainAccount: String(qq), ...out };
+  const cfgTmp = `${CONFIG_FILE}.tmp-${process.pid}`;
   writeFileSync(
-    CONFIG_FILE,
+    cfgTmp,
     '# 由管理界面 http://127.0.0.1:' +
       (Number(config.webui?.port) || 3099) +
       ' 维护。\n# 详细注释和说明见 README.md。\n' +
       yaml.dump(ordered, { lineWidth: 200, noRefs: true, quotingType: '"' }),
     'utf8',
   );
+  renameSync(cfgTmp, CONFIG_FILE);
   return { backup: bak, moved: Object.keys(priv) };
 }
 
@@ -804,14 +808,15 @@ function saveConfig(patch) {
   for (const k of order) if (k in raw) out[k] = raw[k];
   for (const k of Object.keys(raw)) if (!(k in out)) out[k] = raw[k];
 
-  writeFileSync(
-    CONFIG_FILE,
-    '# 由管理界面 http://127.0.0.1:' +
+  {
+    const cfgText = '# 由管理界面 http://127.0.0.1:' +
       config.webui.port +
       ' 维护。\n# 详细注释和说明见 README.md。\n' +
-      yaml.dump(out, { lineWidth: 200, noRefs: true, quotingType: '"' }),
-    'utf8',
-  );
+      yaml.dump(out, { lineWidth: 200, noRefs: true, quotingType: '"' });
+    const cfgTmp = `${CONFIG_FILE}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(cfgTmp, cfgText, 'utf8');
+    renameSync(cfgTmp, CONFIG_FILE);
+  }
 
   reloadConfig();
   // ⚠️ 2026-09-16：改了「日常事件每日条数」要**当天立刻生效**
@@ -951,7 +956,7 @@ const AGENT_TASKS_HTML = [
   '<div class="hint">点一条看那次她到底在做什么 ｜ <a href="#" id="rf" style="color:#79c0ff">刷新</a>（有更新会自动刷）</div>',
   '<div id="list">加载中…</div>',
   '</div><script>',
-  'function esc(s){return String(s==null?"":s).replace(/[&<>]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;"}[c]})}',
+  'function esc(s){return String(s==null?"":s).replace(/[&<>"\\x27]/g,function(c){return c==="&"?"&amp;":c==="<"?"&lt;":c===">"?"&gt;":c==="\\x27"?"&#39;":"&quot;"})}',
   'function fmt(t){try{return new Date(t).toLocaleString("zh-CN",{hour12:false})}catch(e){return ""}}',
   // ⚠️⚠️ 2026-10-16 加：**"看对话"要能在跑着的时候看**（用户：「正在跑的能不能也把对话显示出来」）——
   //    · `openIds`：刷新（SSE 推来的）之后，**原来展开的那几条保持展开** ✓
@@ -985,8 +990,9 @@ const AGENT_TASKS_HTML = [
   '  if(!j.tasks||!j.tasks.length){L.textContent="还没有任务";return}',
   '  L.innerHTML=j.tasks.map(function(t){',
   '    var arts=(t.arts||[]).map(function(a){return a.name}).join("、");',
-  '    return "<div class=\\"t\\" data-id=\\""+esc(t.id)+"\\" data-status=\\""+esc(t.status||"")+"\\">"+',
-  '      "<div><b>"+esc(t.task||"")+"</b><span class=\\"s "+esc(t.status||"")+"\\">"+esc(t.status||"")+"</span></div>"+',
+  '    var stt=(t.status==="running"||t.status==="done"||t.status==="failed"||t.status==="killed")?t.status:"unknown";',
+  '    return "<div class=\\"t\\" data-id=\\""+esc(t.id)+"\\" data-status=\\""+esc(stt)+"\\">"+',
+  '      "<div><b>"+esc(t.task||"")+"</b><span class=\\"s "+esc(stt)+"\\">"+esc(stt)+"</span></div>"+',
   '      "<div class=\\"m\\">"+fmt(t.startedAt)+" ｜ "+esc(t.byName||t.by||"")+(t.cost?" ｜ "+t.cost+" 秒":"")+(t.gid?" ｜ 群 "+esc(t.gid):"")+"</div>"+',
   '      (t.text?"<div class=\\"m\\">她说的："+esc(String(t.text).slice(0,140))+"</div>":"")+',
   '      (arts?"<div class=\\"m\\">产物："+esc(arts)+"</div>":"")+',
@@ -1453,13 +1459,67 @@ const routes = {
         log.debug?.(`[界面] 读 DSH 模型清单失败（不影响选择）：${e.message}`);
       }
 
-      const stations = [...byUrl.values()].filter((s) => s.models.length);
+      // ⚠️ 2026-12-17：DSH 0.3 的模型目录（models/catalog）——补全每个站点的模型 + 每个模型的思考强度选项
+      let effortsByModel = {};
+      let catalogDefault = null;
+      try {
+        const dsh = await import('./dsh-client.js');
+        const base = resolveDshBase();
+        const cookie = await dsh.discoverDshSessionCookie(base);
+        if (cookie) {
+          const res = await fetch(`${base}/api/models/catalog`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', cookie },
+            body: JSON.stringify({ type: 'client-request', rpcId: crypto.randomUUID(), method: 'models/catalog', payload: { args: {} } }),
+            signal: AbortSignal.timeout(8000),
+          });
+          const j = await res.json();
+          const val = j?.result?.value;
+          catalogDefault = val?.default ?? null;
+          const HOST2PROV2 = [
+            ['example', 'chihaya2'],
+            ['api.deepseek.com', 'deepseek-official'],
+            ['generativelanguage', 'google'],
+            ['googleapis', 'google'],
+            ['127.0.0.1:8080', 'qwen4'],
+            ['127.0.0.1:18084', 'local'],
+            ['api.minimaxi.com', 'minimax'],
+            ['api.88api.ai', 'zzz'],
+          ];
+          const stFor = (pid) => [...byUrl.values()].find((s) => {
+            const hit = HOST2PROV2.find(([h]) => s.baseURL.toLowerCase().includes(h));
+            return hit && hit[1] === pid;
+          });
+          for (const g of Array.isArray(val?.groups) ? val.groups : []) {
+            const st = stFor(String(g?.id ?? ''));
+            for (const mm of Array.isArray(g?.models) ? g.models : []) {
+              const id = String(mm?.id ?? '').trim();
+              if (!id) continue;
+              if (st && !st.models.includes(id)) st.models.push(id);
+              const eff = Array.isArray(mm?.reasoning?.efforts)
+                ? mm.reasoning.efforts.map((x) => String(x?.id ?? '')).filter(Boolean)
+                : [];
+              if (eff.length) effortsByModel[id] = eff;
+            }
+          }
+        }
+      } catch (e) {
+        log.debug?.(`[界面] 读 DSH 0.3 模型目录失败（不影响选择）：${e.message}`);
+      }
+
+      // 只留 DSH 0.3 认得的站点（shadow-chat 的 HOST→provider 映射认不出的站点选了也没用）
+      const DSH_HOSTS = ['example', 'api.deepseek.com', 'generativelanguage', 'googleapis', '127.0.0.1:8080', '127.0.0.1:18084', 'api.minimaxi.com', 'api.88api.ai'];
+      const stations = [...byUrl.values()].filter(
+        (s) => s.models.length && DSH_HOSTS.some((h) => s.baseURL.toLowerCase().includes(h)),
+      );
       return send(res, 200, {
         ok: true,
         stations,
         current: config.privateWork?.ai ?? null, // { baseURL, model } 或 null
         defaultModel: String(llm.model ?? ''),
         defaultBaseURL: String(llm.baseURL ?? ''),
+        effortsByModel,
+        catalogDefault,
       });
     } catch (e) {
       send(res, 500, { ok: false, error: e.message });
@@ -1472,7 +1532,18 @@ const routes = {
       if (!pw.enabled()) {
         return send(res, 200, { ok: true, off: true, friends: [], counting: 0, defaults: {} });
       }
-      return send(res, 200, pw.uiData());
+      const data = pw.uiData();
+      try {
+        const sh = await import('./shadow-chat.js');
+        await Promise.all(
+          (Array.isArray(data.friends) ? data.friends : []).map(async (f) => {
+            try {
+              f.dshBusy = await sh.sessionBusy(`私聊${f.qq}`);
+            } catch {}
+          }),
+        );
+      } catch {}
+      return send(res, 200, data);
     } catch (e) {
       send(res, 500, { ok: false, error: e.message });
     }
@@ -1502,7 +1573,183 @@ const routes = {
     }
   },
 
- // ── B 站视频分享（2026-10-15 要求）──────────────────────
+  /**
+   * 2026-12-17：DSH 工作模式「发送桥」的 bot 侧出口（DSH 插件 qq_send 调这里）——
+   *   让 DSH 自己把文本 / 图片 / 文件真发到客户 QQ（走机器人账号的 OneBot）。
+   *   body: { to, kind:'text'|'image'|'file', text?, path?, name? }
+   */
+  'POST /api/dsh-send': async (req, res) => {
+    let body = {};
+    try {
+      body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    } catch {}
+    try {
+      const to = String(body.to ?? '').trim();
+      const groupId = String(body.groupId ?? body.group_id ?? '').trim();
+      const kind = String(body.kind ?? 'text').trim();
+      if (!['text', 'image', 'file'].includes(kind)) return send(res, 400, { ok: false, error: 'kind 只支持 text / image / file' });
+      if (!bot) return send(res, 500, { ok: false, error: 'bot 实例还没起来' });
+      const pw = await import('./private-work.js');
+      const isGroup = !!groupId;
+      if (isGroup) {
+        if (!/^\d{5,12}$/.test(groupId)) return send(res, 400, { ok: false, error: 'groupId 必须是群号' });
+        const allowGroups = new Set((Array.isArray(config.trigger?.allowGroups) ? config.trigger.allowGroups : []).map(String));
+        if (!allowGroups.has(groupId)) return send(res, 403, { ok: false, error: '这个群不在当前账号的允许群列表里' });
+      } else {
+        if (!/^\d{5,12}$/.test(to)) return send(res, 400, { ok: false, error: 'to 必须是客户 QQ 号' });
+        // 收件人限定为工作模式里的客户（不是任意 QQ）
+        if (!pw.isAllowedFriend?.(to) || !pw.asCustomer?.(to)) {
+          return send(res, 403, { ok: false, error: '发送对象不是当前工作模式的客户' });
+        }
+      }
+      if (kind === 'text') {
+        const rawText = String(body.text ?? '').trim();
+        if (!rawText) return send(res, 400, { ok: false, error: 'text 不能为空' });
+        // qq_send 发文字也要过禁词兜底
+        let text = rawText;
+        try {
+          const hg = pw.humanizeOut?.(rawText);
+          if (hg?.hit) {
+            log.warn(
+              `[dsh-send] 真人化兜底：文本命中内部词（${hg.hits.join('、')}）⇒ ` +
+                `${hg.action === 'fallback' ? '自然短句兜底' : hg.action === 'off' ? '已关闭（原样放行）' : '最小口语改写'}`,
+            );
+            try {
+              appendFileSync(
+                join(ROOT, 'logs', 'humanize-guard.ndjson'),
+                JSON.stringify({ at: new Date().toISOString(), uid: isGroup ? `group:${groupId}` : to, via: 'dsh-send', hits: hg.hits, action: hg.action, orig: rawText.slice(0, 600), out: String(hg.text ?? '').slice(0, 600) }) + '\n',
+                'utf8',
+              );
+            } catch {}
+            if (String(hg.text ?? '').trim()) text = String(hg.text).trim();
+          }
+        } catch {}
+        try { text = pw.humanStylePolish?.(text) ?? text; } catch {}
+        // 跟双通道回复一样分条，别粘成一大段
+        let pieces = [];
+        try {
+          pieces = typeof bot.splitForSend === 'function' ? bot.splitForSend(text) : [];
+        } catch {}
+        pieces = (Array.isArray(pieces) ? pieces : []).map((x) => String(x ?? '').trim()).filter(Boolean);
+        if (!pieces.length) pieces = [text];
+        let sentPieces = 0;
+        for (let i = 0; i < pieces.length; i++) {
+          if (i > 0) {
+            let wait = 700;
+            try {
+              const bm = await import('./bot.js');
+              wait = Number(bm.chunkDelay?.() ?? 700);
+            } catch {}
+            if (Number.isFinite(wait) && wait > 0) await new Promise((r2) => setTimeout(r2, wait));
+          }
+          const r = isGroup
+            ? await bot.call('send_group_msg', { group_id: Number(groupId), message: [{ type: 'text', data: { text: pieces[i] } }] })
+            : await bot.sendText({ message_type: 'private', user_id: to }, pieces[i], { reply: false });
+          // 真实回执判定（bot.call 对「接管 / 催进度 hold / 被清理」返回 message_id:0 的假成功，不再当已发；
+          // ⚠️ message_id 可为负数，isSendOk 已修正）
+          if (!isSendOk(r)) {
+            return send(res, 502, {
+              ok: false,
+              blocked: r?.swallowReason || undefined,
+              partial: sentPieces > 0,
+              sentPieces,
+              error: `文本第 ${i + 1}/${pieces.length} 段没有发出去（被接管/催进度拦住或协议端失败）`,
+            });
+          }
+          sentPieces += 1;
+        }
+        const target = isGroup ? `群 ${groupId}` : to;
+        log.info(`[dsh-send] 文本 → ${target}（${text.length} 字，分 ${pieces.length} 条）`);
+        if (!isGroup) try { pw.noteAgentText?.(to, text); } catch {}
+        return send(res, 200, { ok: true, text: `文本已发给 ${target}（${pieces.length} 条 / ${text.length} 字）` });
+      }
+      const p = String(body.path ?? '').trim();
+      if (!p) return send(res, 400, { ok: false, error: `${kind} 需要 path（客户工作区里的文件）` });
+      // 只允许发「该客户工作区内」的交付物：realpath 解析后必须仍在工作区内（拒 .. / 符号链接逃逸），
+      // 拒绝隐藏目录（.agent-teams 等）、配置/凭据/数据库类敏感文件和指令文件；常规源码/脚本/JSON 交付物放行。
+      let real = '';
+      let stat = null;
+      try {
+        real = realpathSync(p);
+        stat = statSync(real);
+        const UNSAFE_EXT = /\.(ya?ml|env|key|pem|ini|cfg|db|sqlite3?)$/i;
+        const UNSAFE_NAME = /^(AGENTS\.md|CLAUDE\.md|要发这些\.md|要说的话\.md|id_rsa|id_ed25519)$/i;
+        let inside = false;
+        if (isGroup) {
+          const roots = [ROOT, join(ROOT, '..'), process.cwd(), ...String(process.env.QQBOT_GROUP_SEND_ROOTS ?? '').split(';').map((x) => x.trim()).filter(Boolean)];
+          for (const r of roots) {
+            try {
+              const rr = realpathSync(r);
+              const rel = pathRelative(rr, real);
+              if (rel && !rel.startsWith('..') && !isAbsolute(rel) && !rel.split(sep).some((seg) => !seg || seg.startsWith('.'))) { inside = true; break; }
+            } catch {}
+          }
+        } else {
+          const rootReal = realpathSync(pw.dirFor(to));
+          const rel = pathRelative(rootReal, real);
+          inside = !!rel && !rel.startsWith('..') && !isAbsolute(rel) && !rel.split(sep).some((seg) => !seg || seg.startsWith('.'));
+        }
+        if (!inside || UNSAFE_EXT.test(real) || UNSAFE_NAME.test(basename(real))) {
+          return send(res, 400, { ok: false, error: isGroup ? '文件不可用：只允许发工作区里的文件' : '文件不可用：只允许发该客户工作区里的交付物' });
+        }
+      } catch {}
+      if (!stat || !stat.isFile()) return send(res, 400, { ok: false, error: '文件不可用' });
+      if (stat.size > 200 * 1024 * 1024) return send(res, 400, { ok: false, error: '文件太大（>200MB）' });
+      // 还太早就不真发，让 DSH 继续检查或等一会儿（别跟客户说失败）
+      if (!isGroup) try {
+        const pace = pw.workPaceInfo?.(to, kind, Date.now());
+        if (pace && Number(pace.remainMs) > 0) {
+          const waitSec = Math.ceil(Number(pace.remainMs) / 1000);
+          const doneSec = Math.round(Number(pace.elapsedMs) / 1000);
+          const minSec = Math.ceil(Number(pace.minMs) / 1000);
+          log.info(`[dsh-send] 交付节奏闸：${to} ${kind} 还太早（${pace.mode}，已做 ${doneSec}s / 至少 ${minSec}s，再等 ${waitSec}s）`);
+          return send(res, 200, {
+            ok: false,
+            code: 'too_early',
+            mode: pace.mode,
+            remainingSeconds: waitSec,
+            minSeconds: minSec,
+            hint: '先继续复查/打磨，别告诉客户发送失败；等够剩余时间再发。',
+            error: `还太早：先别发（${pace.mode === 'new' ? '新单' : '修改'}已做 ${doneSec} 秒，至少要做到 ${minSec} 秒）；再等 ${waitSec} 秒，先继续检查/复盘/打磨，别马上硬重试，也别告诉客户失败。`,
+          });
+        }
+      } catch {}
+      const target = isGroup ? `群 ${groupId}` : to;
+      if (kind === 'image') {
+        const url = 'file:///' + real.replace(/\\/g, '/');
+        const r = isGroup
+          ? await bot.call('send_group_msg', { group_id: Number(groupId), message: [{ type: 'image', data: { file: url } }] })
+          : await bot.call('send_private_msg', { user_id: to, message: [{ type: 'image', data: { file: url } }] });
+        if (!isSendOk(r)) return send(res, 502, { ok: false, blocked: r?.swallowReason || undefined, error: '图片没发出去（被拦住或协议端失败）' });
+        if (!isGroup) try {
+          pw.noteAgentSent?.(to, [{ name: basename(real), path: real, size: stat.size }]);
+        } catch {}
+        log.info(`[dsh-send] 图片 → ${target}：${basename(real)}（${stat.size} 字节）`);
+        return send(res, 200, { ok: true, text: `图片已发给 ${target}：${basename(real)}` });
+      }
+      if (kind === 'file') {
+        const name = String(body.name ?? '').trim() || basename(p);
+        const r = isGroup
+          ? await bot.call('upload_group_file', { group_id: Number(groupId), file: real, name }, { timeoutMs: 180000 })
+          : await bot.call('upload_private_file', { user_id: to, file: real, name }, { timeoutMs: 180000 });
+        if (!isSendOk(r)) return send(res, 502, { ok: false, blocked: r?.swallowReason || undefined, error: '文件没发出去（被拦住或协议端失败）' });
+        if (!isGroup) try {
+          bot.noteSentFile?.(to, name, stat.size);
+        } catch {}
+        if (!isGroup) try {
+          pw.noteAgentSent?.(to, [{ name, path: real, size: stat.size }]);
+        } catch {}
+        log.info(`[dsh-send] 文件 → ${target}：${name}（${stat.size} 字节）`);
+        return send(res, 200, { ok: true, text: `文件已发给 ${target}：${name}` });
+      }
+      return send(res, 400, { ok: false, error: 'kind 只支持 text / image / file' });
+    } catch (e) {
+      log.warn(`[dsh-send] 失败：${e.message}`);
+      send(res, 500, { ok: false, error: '发送桥内部错误（详见日志）' });
+    }
+  },
+
+  // ── B 站视频分享（2026-10-15 要求）──────────────────────
   // ⚠️⚠️ **按群**存的（用户：「b站分享也要分群调节」）——
   //    写 `accounts/<QQ>.yml` 的 `groupParams.<群>.biliShare` ✓
   //    （跟「按群设定」页同一套机制：`accounts.patch` 深合并 ⇒ 不冲掉别的段）✓
@@ -1838,6 +2085,8 @@ const routes = {
     });
   },
 
+  // 工作模式设置页要读当前配置（原来只有 POST，GET 404 ⇒ 页面永远回填硬编码默认值、一保存就覆盖真实配置）
+  'GET /api/config': async (_req, res) => send(res, 200, { ok: true, config: configForUi() }),
   'POST /api/config': async (req, res) => {
     const patch = JSON.parse((await readBody(req)).toString('utf8'));
     try {
@@ -3066,11 +3315,14 @@ const routes = {
     } catch {}
     res.write(': connected\n\n');
     const ab = await import('./agent-bridge.js');
-    const off = ab.onTaskChange(() => {
+    const wt = await import('./work-team-tasks.js');
+    const push = () => {
       try {
         res.write('event: change\ndata: {}\n\n');
       } catch {}
-    });
+    };
+    const off = ab.onTaskChange(push);
+    const offWt = wt.onChange(push);
     // ⚠️ 心跳：中间可能有代理/防火墙，久了不发东西会被断
     const hb = setInterval(() => {
       try {
@@ -3081,6 +3333,9 @@ const routes = {
       clearInterval(hb);
       try {
         off();
+      } catch {}
+      try {
+        offWt();
       } catch {}
       try {
         res.end();
@@ -3605,7 +3860,11 @@ const routes = {
     const u = new URL(req.url, 'http://x');
     const limit = Math.min(200, Math.max(1, Number(u.searchParams.get('limit') ?? 50) || 50));
     const ab = await import('./agent-bridge.js');
-    send(res, 200, { ok: true, tasks: ab.taskHistory(limit), running: ab.status().running });
+    const wt = await import('./work-team-tasks.js');
+    const merged = [...ab.taskHistory(limit), ...wt.listTasks(limit)]
+      .sort((a, b) => (Number(b.startedAt) || 0) - (Number(a.startedAt) || 0))
+      .slice(0, limit);
+    send(res, 200, { ok: true, tasks: merged, running: ab.status().running || merged.some((t) => t?.status === 'running') });
   },
 
   /** 单条任务 + 那次会话的对话（页面点开就看这个） */
@@ -3613,14 +3872,104 @@ const routes = {
     const u = new URL(req.url, 'http://x');
     const id = String(u.searchParams.get('id') ?? '').trim();
     const ab = await import('./agent-bridge.js');
-    const t = ab.taskHistory(200).find((x) => String(x.id) === id);
+    const wt = await import('./work-team-tasks.js');
+    const teamTask = wt.findTask(id);
+    const t = ab.taskHistory(200).find((x) => String(x.id) === id) || teamTask;
     if (!t) return send(res, 200, { ok: false, error: '没有这条任务（可能太老了，只留最近 200 条）' });
+    if (teamTask) {
+      const talk = teamTask.text ? [{ role: 'assistant', text: String(teamTask.text) }] : [];
+      return send(res, 200, { ok: true, task: { ...t }, talk });
+    }
     // ⚠️⚠️ 2026-10-16 加（用户：「正在跑的能不能也把对话显示出来」）——
     //    历史里 `sessionId` 空着时（老任务 / 还没跑完的），**按工作区 + 时间反查**会话目录 ✓
     //    不然点开就是「（这次没有可显示的对话）」
     const sid = String(t.sessionId ?? '') || ab.sessionIdForTask(t);
     const talk = sid ? await ab.readSessionTalk(sid).catch(() => []) : [];
     send(res, 200, { ok: true, task: { ...t, sessionId: sid }, talk });
+  },
+
+  /**
+   * 2026-12-17：工作模式「状态机」由 DSH 队长直接填写（DSH 插件工具 qq_work 调这里）。
+   *   body: { to, stage?, note?, taskTitle?, etaMinutes?, clearEta?, status?, task?, artifacts?, sessionId?, taskId? }
+   *   · stage → private-work 的 s.stage（intake/confirming/running/waiting/done/sendfail）
+   *   · status/task/artifacts/note → 写进「本机任务」列表（work-team-tasks.json）
+   */
+  'POST /api/dsh-work': async (req, res) => {
+    let body = {};
+    try {
+      body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    } catch {}
+    try {
+      const to = String(body.to ?? '').trim();
+      if (!/^\d{5,12}$/.test(to)) return send(res, 400, { ok: false, error: 'to 必须是客户 QQ 号' });
+      const pw = await import('./private-work.js');
+      const wt = await import('./work-team-tasks.js');
+      const status = String(body.status ?? '').trim();
+      const STAGES = ['intake', 'confirming', 'running', 'waiting', 'done', 'sendfail'];
+      const STATUSES = ['running', 'done', 'failed', 'killed'];
+      const stageIn = body.stage === undefined || body.stage === null ? '' : String(body.stage).trim();
+      if (status && !STATUSES.includes(status)) return send(res, 400, { ok: false, error: 'status 只能是 running/done/failed/killed' });
+      if (stageIn && !STAGES.includes(stageIn)) return send(res, 400, { ok: false, error: 'stage 不合法' });
+      const stateRes = pw.noteAgentStatus
+        ? pw.noteAgentStatus(to, {
+            stage: stageIn,
+            note: body.note,
+            taskTitle: body.taskTitle ?? body.task,
+            etaMinutes: body.etaMinutes,
+            clearEta: Boolean(body.clearEta),
+            status,
+          })
+        : { ok: false, error: 'private-work 没有 noteAgentStatus' };
+      if (!stateRes?.ok) {
+        return send(res, 500, { ok: false, error: stateRes?.error || '状态没写进去', state: stateRes });
+      }
+      let taskId = String(body.taskId ?? '').trim();
+      if (taskId) {
+        const own = wt.findTask(taskId);
+        if (!own || String(own.by) !== to) return send(res, 403, { ok: false, error: 'taskId 不属于这个客户' });
+      }
+      if (!taskId) {
+        const cur = wt.listTasks(200).find((t) => String(t.by) === to && t.status === 'running');
+        if (cur) taskId = cur.id;
+      }
+      const hasTaskFields = !!(body.task || status === 'running' || status === 'done' || status === 'failed' || status === 'killed' || body.note !== undefined || Array.isArray(body.artifacts));
+      if (!taskId && hasTaskFields) {
+        // 不传 taskId 时优先挂到该客户最近一条任务上（原来只传 status:done/note 会被静默丢弃）
+        const last = wt.listTasks(200).find((t) => String(t.by) === to);
+        if (last && !body.task && status !== 'running') taskId = last.id;
+        if (!taskId) {
+          taskId = wt.start({
+            task: body.task || `【开工】${String(body.taskTitle ?? '').trim() || '帮忙做一件事'}`,
+            by: to,
+            byName: String(body.customerName ?? body.byName ?? ''),
+            sessionId: String(body.sessionId ?? ''),
+          });
+        }
+      }
+      if (taskId) {
+        const patch = {};
+        if (status) patch.status = status;
+        if (body.task) patch.task = `【开工】${String(body.task).replace(/^【开工】/, '').slice(0, 190)}`;
+        if (body.note !== undefined) patch.text = String(body.note).slice(0, 800);
+        if (Array.isArray(body.artifacts)) {
+          patch.arts = body.artifacts
+            .map((a) => (typeof a === 'string' ? { name: a } : a))
+            .filter((a) => a && a.name);
+        }
+        if (body.sessionId) patch.sessionId = String(body.sessionId);
+        if (!wt.update(taskId, patch)) return send(res, 500, { ok: false, error: '任务记录没更新上', taskId });
+      }
+      log.info(`[dsh-work] 队长填状态 → ${to}：stage=${stateRes?.stage ?? '-'} status=${status || '-'} task=${taskId || '-'}`);
+      return send(res, 200, {
+        ok: true,
+        text: `状态已填：stage=${stateRes?.stage ?? ''} ｜ 本机任务=${taskId || '未关联'}`,
+        state: stateRes,
+        taskId,
+      });
+    } catch (e) {
+      log.warn(`[dsh-work] 失败：${e.message}`);
+      send(res, 500, { ok: false, error: e.message });
+    }
   },
 
   'GET /api/group-params': async (req, res) => {
@@ -4194,7 +4543,7 @@ const routes = {
     try {
       const pw = await import('./private-work.js');
       const r = await pw.backfillBoth(qq, bot, {
-        count: Math.max(20, Number(b.count) || 60),
+        count: Math.min(200, Math.max(20, Number(b.count) || 60)),
         // ⚠️ `say:false` = 只补、不打扰他（补文件那条会回他一句「补发一下」）
         say: b.say !== false,
       });
@@ -4213,7 +4562,7 @@ const routes = {
     if (!/^\d{5,12}$/.test(qq)) return send(res, 200, { ok: false, error: '要填 QQ 号' });
     try {
       const pw = await import('./private-work.js');
-      const r = await pw.backfillFiles(qq, bot, Math.max(20, Number(b.count) || 40), {
+      const r = await pw.backfillFiles(qq, bot, Math.min(200, Math.max(20, Number(b.count) || 40)), {
         // ⚠️ 默认**顺带回他一句**（用户：「帮我补发一下收到文件之后回复的消息」）——
         //    想只补文件不打扰他，就传 `say:false` ✓
         say: b.say !== false,
@@ -5924,6 +6273,37 @@ export function startWebUI(botInstance = null) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     const key = `${req.method} ${url.pathname}`;
+    // ── 最低成本保护（2026-12-17 审计 F-02/F-03）──
+    // ① 只认回环 Host（防 DNS rebinding）；② 写请求必须是 application/json（挡 text/plain 简单请求 CSRF）；
+    // ③ 带 Origin 的必须来自本机页面；④ Sec-Fetch-Site 只许同源/none。插件 / curl 不带 Origin 照旧可调。
+    try {
+      const hostName = String(req.headers.host ?? '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+      if (hostName && !['127.0.0.1', 'localhost', '::1'].includes(hostName)) {
+        return send(res, 403, { ok: false, error: 'forbidden host' });
+      }
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(String(req.method ?? '').toUpperCase())) {
+        const ct = String(req.headers['content-type'] ?? '').toLowerCase();
+        const origin = String(req.headers.origin ?? '').trim();
+        let sameOriginPage = false;
+        if (origin) {
+          let oh = '';
+          try { oh = new URL(origin).hostname.toLowerCase(); } catch {}
+          if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(oh)) return send(res, 403, { ok: false, error: 'forbidden origin' });
+          sameOriginPage = true;
+        }
+        const sfs = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
+        if (sfs && !['same-origin', 'none'].includes(sfs)) return send(res, 403, { ok: false, error: 'forbidden site' });
+        // 本机页面来的请求放行（前端有上传、无 body 的 POST）；跨站的 Origin 上面已经拦了
+        if (!sameOriginPage) {
+          const noBody = !req.headers['content-length'] || String(req.headers['content-length']) === '0';
+          // 这两个路由是原始二进制/multipart 上传（test/webui.js 用 Node fetch 传 PNG，无 Origin 无 Content-Type）
+          const binaryUploadPath = ['/api/upload', '/api/persona/avatar'].includes(String(url.pathname));
+          const binaryType = !ct || ct.startsWith('application/octet-stream') || ct.startsWith('image/') || ct.startsWith('audio/') || ct.startsWith('video/');
+          const okType = ct.includes('application/json') || ct.includes('multipart/form-data') || noBody || (binaryUploadPath && binaryType);
+          if (!okType) return send(res, 415, { ok: false, error: 'content-type 必须是 application/json' });
+        }
+      }
+    } catch {}
 
     try {
       // ⚠️ 多 QQ 号：页面在"当前控制哪个号"上带的头。指的不是本进程就转发过去。
@@ -6009,9 +6389,8 @@ export function startWebUI(botInstance = null) {
     }
   });;
 
-  // host 用 "::" 时 Node 默认同时接受 IPv4 和 IPv6（双栈），
-  // 这样浏览器无论是走 127.0.0.1 还是 localhost→::1 都能打开。
-  const host = config.webui.host === '127.0.0.1' ? '::' : config.webui.host;
+  // 配置写 127.0.0.1 就只监听 127.0.0.1（原来改写成 "::" 双栈 ⇒ 实际监听 0.0.0.0 所有网卡、无鉴权暴露管理面）
+  const host = String(config.webui.host || '127.0.0.1');
 
   server.listen({ port: config.webui.port, host, ipv6Only: false }, () => {
     log.info('═══════════════════════════════════════');
