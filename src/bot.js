@@ -426,6 +426,15 @@ export function stripMdLite(text) {
     .replace(/~~([^~]+)~~/g, '$1'); // ~~删除线~~
 }
 
+/** 模型把工具调用写成 <tool_call>…</tool_call> 文本时，从外发正文里整块剥掉（不执行，只防止字面 markup 进群） */
+export function stripToolCallMarkup(text) {
+  return String(text ?? '')
+    .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
+    .replace(/<tool_call>[\s\S]*$/gi, '')
+    .replace(/<\/?tool_call[^>]*>/gi, '')
+    .trim();
+}
+
 /**
  * 「现在这个点，按你的时间表你应该在哪」。
  *
@@ -5781,6 +5790,19 @@ export class Bot {
     //      那些直接 `call('send_*')` 的定时任务**全都覆盖** ✓
     if (/^send_(group|private)_msg$/.test(String(action)) && params?.message !== undefined) {
       try {
+        /* 模型偶尔把 <tool_call>…</tool_call> 当正文吐出来 —— 最底层出口再剥一次（字符串 / 段数组都管） */
+        const stripSeg = (m) => {
+          if (typeof m === 'string') return stripToolCallMarkup(m);
+          if (Array.isArray(m)) {
+            return m.map((s) => (s?.type === 'text' && s.data && typeof s.data.text === 'string'
+              ? { ...s, data: { ...s.data, text: stripToolCallMarkup(s.data.text) } } : s));
+          }
+          return m;
+        };
+        const cleaned = stripSeg(params.message);
+        if (cleaned !== params.message && JSON.stringify(cleaned) !== JSON.stringify(params.message)) {
+          params = { ...params, message: cleaned };
+        }
         const fixed = atifyText(params.message, String(params.group_id ?? ''));
         if (fixed !== params.message) {
           log.info('[消息] 把文本里的 @ 换成了 at 段（QQ 会按群昵称显示成蓝色 ✓）');
@@ -6004,6 +6026,7 @@ export class Bot {
       log.info(`[发段] ${String(text).trim().length} 字：${String(text).trim().slice(0, 24).replace(/\n/g, ' ')}`);
     }
     text = String(text ?? '').replace(/\[\s*(?:戳一戳|拍一拍)[^\]\n]*\]/g, '');
+    text = stripToolCallMarkup(text);
     /* ⚠️⚠️⚠️ 2026-12-11 加：**同一个残渣在唯一出口再兜一次**（用户截图那条）。
      *
      *   为什么 `splitForSend` 那层剥过了还要再剥：分条会把一段话切成几条，
@@ -13219,6 +13242,17 @@ if (privateWork.isWorkChat(event)) return false;
         }
       }
 
+      if (event?._skipSpeak) {
+        /* 2026-12-23：调了「不接」⇒ 这一轮一个字都不发 —— 包括下面"第一次返回空 → 重试"那条路，
+         * 原来它直接 sendText，绕过了 sendChunk 里的 _skipSpeak 检查 ✗ */
+        log.info('[发送] 她调了「不接」⇒ 这一轮不发言（不走进空回复重试）✓');
+        try {
+          if (event?._thinkId) {
+            thinkLog.finish(event._thinkId, { reply: '（这一轮她判断这话不该接，没有发言）', ...thinkModelOf() });
+          }
+        } catch {}
+        return;
+      }
       if (!sentFirst) {
         // ⚠️ 模型返回空（2026-09-12 真实踩过）：**先重试一次再说话**。
         //
