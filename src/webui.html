@@ -2294,7 +2294,7 @@ body.dark .mch-card{background:var(--card)}
         <br>⚠️ 两套上限都是<b>现读的</b>：本地取 Strata 档位 JSON 的 <code>--max-context</code>
         （快档 65536 / 长档 131072；模型没跑时按配置显示真上限，旁边另标模型原生长度）；
         全量取云端 <code>/v1/models</code> 里的 <code>context_window</code> ——
-        那家没给就显示「未提供」，不猜。
+        接口没给就<b>默认按 1M（1,048,576）</b>算，并在下面注明「默认按 1M 算」。
       </p>
       <!-- ⚠️ 2026-11-27 加：把「这次算的是哪个号」写在面板上 ——
            用户报过「爱音那页还是 saki 的数」，而接口层已经查过是对的（带号头 17,914 / 不带 33,739）。
@@ -10993,11 +10993,12 @@ async function renderCapacity() {
 
   var lite = j.lite || {};
   var full = j.full || {};
-  /* ⚠️ 上限全部**由后端自动读**（本地 llama-server 的 meta.n_ctx / 云端的 context_window），
-     读不到就是 0 ⇒ 界面显示"未提供"，不写死任何数 ✗ */
+  /* ⚠️ 上限全部**由后端自动读**（本地 llama-server 的 meta.n_ctx / 云端的 context_window）；
+     云端读不到时长后端默认按 1M（1,048,576）算并给 fullCtxDefault=true，界面据此注明 */
   var liteCtx = Number(j.ctxLimit || 0);        // 本地当前 -c
   var liteTrain = Number(j.ctxTrain || 0);      // 本地模型原生（常远大于 -c）
   var fullCtx = Number(j.fullCtxLimit || 0);    // 云端 context_window
+  var fullCtxDefault = !!j.fullCtxDefault;      // 接口没给上限 ⇒ 默认 1M
   var fullModel = String(j.fullCtxModel || '');
 
   var liteLayers = tankLayers(lite.parts, sumTok(lite.parts));
@@ -11088,7 +11089,7 @@ async function renderCapacity() {
     one(
       fullLayers, fullFill, '全量（知识库）', fullUse, fullCtx, full.total,
       fullIn, fullMaxOut, full.peakAt,
-      fullModel ? fullModel + ' · 上限读自 /v1/models' : ''
+      fullModel ? fullModel + (fullCtxDefault ? ' · 上限接口未提供，默认按 1M 算' : ' · 上限读自 /v1/models') : ''
     )
   );
 

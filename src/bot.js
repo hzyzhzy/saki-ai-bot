@@ -436,6 +436,27 @@ export function stripToolCallMarkup(text) {
 }
 
 /**
+ * 从正文里认出 `<tool_call>send_sticker {json}</tool_call>`（2026-12-23 用户拍板：
+ * 模型把表情工具写成这种完整标记时，当真的「发送表情」执行；只认 send_sticker 这一个工具）。
+ * 返回去掉标记后的正文 + 里面的表情 tag 列表。
+ */
+export function extractInlineStickerCalls(text) {
+  const tags = [];
+  const out = String(text ?? '').replace(
+    /<tool_call>\s*send_sticker\s+(\{[\s\S]*?\})\s*<\/tool_call>/gi,
+    (raw, jsonStr) => {
+      try {
+        const a = JSON.parse(jsonStr);
+        const t = String(a?.哪个 ?? a?.tag ?? a?.表情 ?? a?.哪个表情 ?? '').trim();
+        if (t) tags.push(t);
+      } catch {}
+      return '';
+    },
+  );
+  return { text: out, tags };
+}
+
+/**
  * 「现在这个点，按你的时间表你应该在哪」。
  *
  * ⚠️⚠️ 2026-09-16 加的（用户截图报的冲突）。那天群里 @她问「你工作没有假期么」，
@@ -6026,6 +6047,18 @@ export class Bot {
       log.info(`[发段] ${String(text).trim().length} 字：${String(text).trim().slice(0, 24).replace(/\n/g, ' ')}`);
     }
     text = String(text ?? '').replace(/\[\s*(?:戳一戳|拍一拍)[^\]\n]*\]/g, '');
+    if (event) {
+      try {
+        const _ex = extractInlineStickerCalls(text);
+        if (_ex.tags.length) {
+          text = _ex.text;
+          if (!event._pendingFace) {
+            event._pendingFace = _ex.tags[0];
+            log.info(`[工具] 正文里认出 <tool_call>send_sticker ⇒ 表情「${event._pendingFace}」已排队，等正文发完再发`);
+          }
+        }
+      } catch {}
+    }
     text = stripToolCallMarkup(text);
     /* ⚠️⚠️⚠️ 2026-12-11 加：**同一个残渣在唯一出口再兜一次**（用户截图那条）。
      *
@@ -24478,6 +24511,17 @@ const _tailLateStatic = [];
       //      空数组对它们无害。
       return [];
     }
+    /* 2026-12-23：正文里如果有 <tool_call>send_sticker {json}</tool_call>（模型把表情工具写成文本）⇒
+     * 认出 tag、从文字里剥掉，等正文发完后按「发送表情」真的把图发出去（只认 send_sticker 这一个工具） */
+    let _inlineSticker = '';
+    try {
+      const _exS = extractInlineStickerCalls(text);
+      if (_exS.tags.length) {
+        text = _exS.text;
+        _inlineSticker = _exS.tags[0];
+        log.info(`[工具] 正文里认出 <tool_call>send_sticker ⇒ 表情「${_inlineSticker}」等正文发完再发`);
+      }
+    } catch {}
     // ⚠️⚠️ 2026-10-10 加（用户截图：「**日常聊天不要带这些，只有剧情需要带一点**」）：
     //    日常（非剧情）里把「（动作/神态描写）」剥掉、**正文留下**；剧情里保留 ✓
     //    ⚠️ 和 `sendText` 里那道是**同一件事的两处接线** —— 两个都是真实出口：
@@ -24613,7 +24657,16 @@ const _tailLateStatic = [];
     //    判断**不 await**（别拖住发送），而且它内部按群节流（默认 5 分钟一次）。
     this.judgeWhere(groupId, text).catch((e) => log.debug(`位置判断失败：${e.message}`));
     const parts = splitChatText(text, { maxChunks: opts.maxChunks });
-    if (!parts.length) return [];
+    if (!parts.length) {
+      if (_inlineSticker) {
+        try {
+          await this.sendFace({ message_type: 'group', group_id: String(groupId) }, _inlineSticker);
+        } catch (e) {
+          log.warn(`表情补发失败：${e.message}`);
+        }
+      }
+      return [];
+    }
  // ⚠️ 2026-09-17 要求加「吃饭状态机」（原话：「有什么影响吃饭的事件会被计入，
     //    下次有人喊她，他自己就知道吃过没有了」）。这里是她**所有自己说的话**的统一出口
     //    （剧情、日常事件、主聊天回复都走它），所以在这一处记账就够，不会漏。
@@ -24692,6 +24745,14 @@ const _tailLateStatic = [];
     //    ⚠️ 我上一版加过又被我自己撤了（他当时说"别改"，我理解错了：
     //      他要的正是"聊天能推动剧情"）—— 这次留着 ✓
     //    ⚠️ fire-and-forget（不 await）：不能拖慢这条消息的发送。
+    if (_inlineSticker) {
+      try {
+        await sleep(280);
+        await this.sendFace({ message_type: 'group', group_id: String(groupId) }, _inlineSticker);
+      } catch (e) {
+        log.warn(`表情补发失败：${e.message}`);
+      }
+    }
     if (!opts.force) this.maybeAutoAdvanceQuietly(groupId);
     return sent;
   }

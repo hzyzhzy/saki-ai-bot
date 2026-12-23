@@ -5069,6 +5069,7 @@ const routes = {
         ctxTrain: lim.localTrain,
         /** 云端上下文（自动读 `context_window`）；0 = 那家没提供 */
         fullCtxLimit: lim.cloudCtx,
+        fullCtxDefault: !!lim.cloudCtxDefault,
         fullCtxModel: lim.cloudModel,
         fullCtxProvider: lim.cloudCtxProvider ?? lim.cloudProvider,
         lite: {
@@ -6052,6 +6053,13 @@ async function readCtxLimits() {
       Number(cm?.meta?.n_ctx) ||
       0;
   }
+  /* 2026-12-23（用户：「把这里读不到的情况的默认数值设为 1M 上下文大小」）：
+   *   接口没给上下文长度 ⇒ 默认按 1M（1,048,576）算，并标记 cloudCtxDefault 让界面说清楚是默认值 */
+  let cloudCtxDefault = false;
+  if (!cloudCtx) {
+    cloudCtx = 1048576;
+    cloudCtxDefault = true;
+  }
 
   const val = {
     /* 本地当前真能用的（模型没跑 ⇒ 退回 `CONFIG.ctx` = 启动时的 `-c`） */
@@ -6067,6 +6075,7 @@ async function readCtxLimits() {
     localMaxOut: Number(localProv?.maxTokens ?? config.llm?.maxTokens ?? 0) || 1024,
     /* 0 = 这家没给出上下文长度（界面显示"未提供"，不猜） */
     cloudCtx,
+    cloudCtxDefault,
     cloudModel,
     cloudProvider: String(cloud?.name ?? ''),
   };
