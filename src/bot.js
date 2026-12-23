@@ -12956,6 +12956,20 @@ if (privateWork.isWorkChat(event)) return false;
       //    「真\n是\n拿」就成了「真。是。拿」，那个梗的形状就没了。
       const rawReplyText = buffer;
 
+      /* 2026-12-23：分条/清洗之前先把正文里的 <tool_call>send_sticker {...}</tool_call> 抽出来 ——
+       * 分条会把 47 字的标记切成 37 字片段，放到 sendText 里就匹配不到了 ✗ */
+      if (buffer) {
+        try {
+          const _exB = extractInlineStickerCalls(buffer);
+          if (_exB.tags.length) {
+            buffer = _exB.text;
+            if (!event._pendingFace) {
+              event._pendingFace = _exB.tags[0];
+              log.info(`[工具] 正文里认出 <tool_call>send_sticker ⇒ 表情「${event._pendingFace}」已排队，等正文发完再发`);
+            }
+          }
+        } catch {}
+      }
       if (buffer) buffer = cleanMarkdown(buffer);
 
  // ⚠️ 聊天里不用的书面标点（破折号等）→ 换成逗号（2026-09-14 要求）。
@@ -13316,7 +13330,17 @@ if (privateWork.isWorkChat(event)) return false;
              *   走重试，回复就必定是"一大段挤在一条里" ✗
              *   （实测：183 字一条发出，日志里没有 `[分条]` 那行）
              *   ⇒ 这里改成同一套分条 + 条间停顿 ✓ */
-            const body2 = dropDashBreak(dropTrailingPeriods(stripChatUncommonPunct(clean2)));
+            let body2 = dropDashBreak(dropTrailingPeriods(stripChatUncommonPunct(clean2)));
+            try {
+              const _exR = extractInlineStickerCalls(body2);
+              if (_exR.tags.length) {
+                body2 = _exR.text;
+                if (event && !event._pendingFace) {
+                  event._pendingFace = _exR.tags[0];
+                  log.info(`[工具] 正文里认出 <tool_call>send_sticker ⇒ 表情「${event._pendingFace}」已排队，等正文发完再发`);
+                }
+              }
+            } catch {}
             const pieces = this.splitForSend(body2);
             if (pieces.length > 1) {
               log.info(
