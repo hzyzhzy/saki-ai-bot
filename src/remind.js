@@ -203,6 +203,27 @@ export function add(r = {}) {
     }
   }
 
+  /* 同群、同内容、同一批提醒对象已经有一条挂着了（还没发）⇒ 不重复排（2026-12-25：模型同一轮排了两条一模一样的） */
+  {
+    const sig = (x) => (Array.isArray(x?.targets) ? x.targets : []).map((t) => String(t?.uid ?? '')).sort().join(',');
+    const dup = st.items.find(
+      (x) =>
+        !x.sentAt &&
+        String(x.what ?? '') === what.slice(0, 200) &&
+        String(x.groupId ?? '') === String(r.groupId ?? '') &&
+        sig(x) === sig(r),
+    );
+    if (dup) {
+      const dd = new Date(Number(dup.at) || 0);
+      const p2 = (n) => String(n).padStart(2, '0');
+      const whenStr =
+        String(dup.trigger ?? '') === 'appear'
+          ? '等他冒头'
+          : `${dd.getMonth() + 1}/${dd.getDate()} ${p2(dd.getHours())}:${p2(dd.getMinutes())}`;
+      return { ok: false, reason: `已经有一条一样的提醒挂着了（${whenStr}），不重复排` };
+    }
+  }
+
   /* ⚠️⚠️⚠️ 2026-11-25 加 `until`（用户：「如果是和她说**接下来 24 个小时要持续观测**，
    *   自动续期要能确实续到 24 小时然后结束，但是如果目标提前完成了可以提前结束」）——
    *
@@ -630,6 +651,7 @@ export function hint(groupId = '', now = Date.now()) {
       return head + extra;
     }),
     '⚠️ 这些是你**答应过、还没到点**的 —— 有人问起你要说得出来（「我四点得喊他」「我在等爱音上线」）。',
+    '· 如果对方已经回应了/事情已经解决（比如他说走了、到家了、不用叫了）⇒ 你可以调 `取消提醒` 把还挂着的那次撤掉，别让它到点再响。',
     '🚫 别主动催、别提前提醒、别当成已经发生的事，也别编没定过的提醒。',
   ].join('\n');
 }
