@@ -6358,6 +6358,39 @@ export class Bot {
     //    要先过 `splitAtMentions()` 换成**真正的 @ 段**（同类之间才叫得动，
     //    见那个函数的注释）。⚠️ 它内部照样用 `stripMdLite` 洗文本，
     //    而且出任何问题都退回纯文本。
+    /* 2026-12-25：定时提醒按她在 set_reminder 时自己选的要@吗（item.mention）真正落到 at 段：
+     * 模型常只把「<主人>，」写进正文、不是 at 段。第一条非空正文发出前补 at 段（只补一次）；
+     * 她已经在正文里写了 @名字 的就不重复补。 */
+    if (text && Array.isArray(event?._dueTargets) && event._dueTargets.length && !event._dueAtDone) {
+      try {
+        const gidA = String(event?.group_id ?? '');
+        const tStr = String(text);
+        const already = event._dueTargets.some((u) => {
+          try {
+            const nm = names.of(u, gidA);
+            return !!nm && tStr.includes('@' + nm);
+          } catch {
+            return false;
+          }
+        });
+        event._dueAtDone = true;
+        if (!already) {
+          const atSegs = [];
+          for (const uid of event._dueTargets) {
+            const u = String(uid ?? '').trim();
+            if (!u) continue;
+            atSegs.push({ type: 'at', data: { qq: u, name: names.of(u, gidA) || '' } });
+          }
+          if (atSegs.length) {
+            segments.push(...atSegs);
+            segments.push({ type: 'text', data: { text: ' ' } });
+            log.info(`[提醒] 定时提醒按要@吗=要 → 首条消息补上 at 段（${event._dueTargets.join('、')}）`);
+          }
+        }
+      } catch (e) {
+        log.debug(`[提醒] 补 at 段出错（照常发）：${e.message}`);
+      }
+    }
     if (text) for (const seg of this.splitAtMentions(event, String(text))) segments.push(seg);
     if (faceFile) {
       // ⚠️ `sub_type: 1` 是关键 —— 它让 QQ 把这张图当**表情**发，而不是图片。
@@ -24038,6 +24071,15 @@ const _tailLateStatic = [];
       '· 也可能你查完发现这事儿不用你说、或者根本不重要 ⇒ 那就别发，或者只说一句就完。',
       `· ${atLine}。`,
     ].join('\n');
+    /* mention 是她在 set_reminder 时自己决定要不要 @（要@吗）；这里按这个决定把 at 段真正落到消息里 */
+    const dueUids =
+      item?.mention === false
+        ? []
+        : Array.isArray(item?.targets) && item.targets.length
+          ? item.targets.map((t) => String(t?.uid ?? '')).filter(Boolean)
+          : by
+            ? [by]
+            : [];
     const fake = {
       message_type: 'group',
       group_id: gid,
@@ -24047,6 +24089,7 @@ const _tailLateStatic = [];
       sender: { card: byName, nickname: byName, user_id: by },
       time: Math.floor(Date.now() / 1000),
       _scheduledTask: item,
+      _dueTargets: dueUids,
     };
     /* ⚠️⚠️ 2026-12-13 改（用户：「**为什么那个看服务器起来没有的提醒不用创建探针提醒
      *   而是定时提醒**」）——

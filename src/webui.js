@@ -1664,7 +1664,7 @@ const routes = {
         return send(res, 200, { ok: true, text: `文本已发给 ${target}（${pieces.length} 条 / ${text.length} 字）` });
       }
       const p = String(body.path ?? '').trim();
-      if (!p) return send(res, 400, { ok: false, error: `${kind} 需要 path（客户工作区里的文件）` });
+      if (!p) return send(res, 400, { ok: false, error: `${kind} 需要 path（私聊填客户工作区里的文件；群发填 ds1 或 qq-ai-bot 里的文件）` });
       // 只允许发「该客户工作区内」的交付物：realpath 解析后必须仍在工作区内（拒 .. / 符号链接逃逸），
       // 拒绝隐藏目录（.agent-teams 等）、配置/凭据/数据库类敏感文件和指令文件；常规源码/脚本/JSON 交付物放行。
       let real = '';
@@ -1690,7 +1690,10 @@ const routes = {
           inside = !!rel && !rel.startsWith('..') && !isAbsolute(rel) && !rel.split(sep).some((seg) => !seg || seg.startsWith('.'));
         }
         if (!inside || UNSAFE_EXT.test(real) || UNSAFE_NAME.test(basename(real))) {
-          return send(res, 400, { ok: false, error: isGroup ? '文件不可用：只允许发工作区里的文件' : '文件不可用：只允许发该客户工作区里的交付物' });
+          const why = !inside
+            ? (isGroup ? '群文件只允许放在 ds1 目录（含 qq-ai-bot）、bot cwd 或 QQBOT_GROUP_SEND_ROOTS 里，且不能有隐藏目录段' : '只允许发该客户工作区里的交付物')
+            : UNSAFE_EXT.test(real) ? '这个扩展名属于配置/凭据/数据库文件，不能发' : '这个文件名属于指令文件/私钥，不能发';
+          return send(res, 400, { ok: false, error: `文件不可用：${why}` });
         }
       } catch {}
       if (!stat || !stat.isFile()) return send(res, 400, { ok: false, error: '文件不可用' });

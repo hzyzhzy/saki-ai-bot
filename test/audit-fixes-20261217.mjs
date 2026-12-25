@@ -75,7 +75,7 @@ const wt = readFileSync(join(ROOT, 'src', 'work-team-tasks.js'), 'utf8');
 check(/每次都新建记录/.test(wt) && /export function epochOf/.test(wt), 'work-team-tasks 每次新建记录 + epoch');
 const wu = readFileSync(join(ROOT, 'src', 'webui.js'), 'utf8');
 check(/const host = String\(config\.webui\.host \|\| '127\.0\.0\.1'\);/.test(wu) && !/=== '127\.0\.0\.1' \? '::'/.test(wu), 'webui 绑定不再把 127.0.0.1 改成 ::');
-check(/realpathSync\(p\)/.test(wu) && /let inside = false;/.test(wu) && /inside = !!rel && !rel\.startsWith\('\.\.'\)/.test(wu) && /文件不可用：只允许发该客户工作区里的交付物/.test(wu), 'dsh-send 私聊限制在客户工作区 realpath 内');
+check(/realpathSync\(p\)/.test(wu) && /let inside = false;/.test(wu) && /inside = !!rel && !rel\.startsWith\('\.\.'\)/.test(wu) && /只允许发该客户工作区里的交付物/.test(wu), 'dsh-send 私聊限制在客户工作区 realpath 内');
 check(/if \(!pw\.isAllowedFriend\?\.\(to\) \|\| !pw\.asCustomer\?\.\(to\)\)/.test(wu), 'dsh-send 限定收件人是工作模式客户');
 check(/const groupId = String\(body\.groupId/.test(wu) && /'send_group_msg'/.test(wu) && /'upload_group_file'/.test(wu) && /这个群不在当前账号的允许群列表里/.test(wu), 'dsh-send 支持群消息/群文件（限当前账号允许的群）');
 {
