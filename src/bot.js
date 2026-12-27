@@ -15491,6 +15491,28 @@ if (privateWork.isWorkChat(event)) return false;
         } catch (e) {
           return `⚠️ ${e.message}。请根据可选模型说明情况，不要声称已经开工。`;
         }
+        /* 2026-12-28：安全判断必须在把工具结果交回模型之前做完 ——
+         * 原来它在 startRun 里面异步做：被拦时 startRun 已经往群里发了「这个我不接…」，
+         * 可模型收到的工具结果仍是「✅ 已经开做了」⇒ 又回了一句「这就给你发出来」✗ */
+        try {
+          const { judgeTaskSafety } = await import('./task-guard.js');
+          const verdict = await judgeTaskSafety(task);
+          if (!verdict.safe) {
+            log.warn(`[任务] ⛔ 安全判断拦下一单（${String(verdict.raw).slice(0, 24)}）：${String(task).slice(0, 80)}`);
+            try {
+              await this.sendToGroup(
+                String(gid5 ?? ''),
+                '这个我不接（看着像要把东西弄没了，我不敢动。要真想做你自己来弄，或者把范围说清我再看看）',
+              );
+            } catch {}
+            return (
+              '⚠️ 这一单**没开工**：安全判断没过（觉得像在损坏东西或批量外传）。\n' +
+              '⚠️ 系统已经替你回过一句「这个我不接（…）」了 —— 你**别再说「这就做 / 这就发」**，要补就照实说不敢接。'
+            );
+          }
+        } catch (e) {
+          log.warn(`[任务] 安全判断出错（这回放行）：${e?.message ?? e}`);
+        }
         // 🚫 **不许 await** —— 这活要跑好几分钟，await 会把她这条回复卡住 ✗
         agentBridge
           .startRun({
@@ -15501,6 +15523,7 @@ if (privateWork.isWorkChat(event)) return false;
             task,
             model: selectedModel?.name ?? '',
             related: true,
+            skipSafety: true,
             /* ALREADY_PATCHED_ATTACH_IDS：把这次带的图（协议端 file id）交给它，
              *   由 startRun 自己下载落地 —— 这条路上不能 await（会卡住她的回复）✓ */
             /* ALREADY_PATCHED_ATTACH_IDS_2 — 2026-12-02（用户：「不会下到无关的图吧」）：

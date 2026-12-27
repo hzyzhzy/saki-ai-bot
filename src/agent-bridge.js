@@ -3455,6 +3455,8 @@ export async function startRun({
   /* ALREADY_PATCHED_ATTACH_IDS — 2026-12-02：协议端的 file id 列表。
    *   由 startRun 自己下载（`bot.js` 那条路不能 await，会卡住她的回复）✓ */
   attachFileIds = [],
+  // 调用方已先做过安全判断（如 bot.js 的「动这一单」）⇒ 这里不重复判、不重复发拦截话
+  skipSafety = false,
 }) {
   // 校验必须在停止旧任务、创建目录及发消息之前完成。
   const selectedModel = resolveTaskModel(model);
@@ -3471,7 +3473,7 @@ export async function startRun({
    *   ⚠️ 这是模型判断，不是关键词（项目铁律）；判不准时它会保守地判 DANGER ✓
    *   ⚠️ 搜图（`mode==='image'`）**不判** —— 那次只搜图、不碰文件，没必要多花一次调用。
    */
-  if (!skipImages) {
+  if (!skipImages && !skipSafety) {
     try {
       const { judgeTaskSafety } = await import('./task-guard.js');
       const verdict = await judgeTaskSafety(String(task ?? ''));
