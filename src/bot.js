@@ -11942,35 +11942,38 @@ if (privateWork.isWorkChat(event)) return false;
         const tag = solveMode ? '[解题模式]' : '[空回复兜底]';
         log.warn(
           `${tag} 这一次被截断了（${solveReport.truncated}，正文 ${buffer.trim().length} 字）` +
-            ` ⇒ **关掉思考重来一次**（max_tokens=${solveMode ? solveMaxTokens() : '默认'}）`,
+            ` ⇒ 最多再试 4 次（第 5 次才关思考；max_tokens=${solveMode ? solveMaxTokens() : '默认'}）`,
         );
-        full = draftBefore.full;
-        buffer = draftBefore.buffer;
-        const retryReport = {};
         let retryOk = false;
-        try {
-          for await (const delta of streamChat(messages, controller.signal, {
-            maxTokens: solveMode ? solveMaxTokens() : 0,
-            /* ⚠️ 2026-11-20 补（用户：「**调用失败了吧，没有深度思考的卡片**」）——
-             *   重试那次原来**不带 tools** ⇒ 4B 在这一轮才想起要调工具，却只能写成文字
-             *   （「【调用工具】深度思考（问题=…）」），而工具回合又只读第一轮的调用 ⇒ 被丢掉 ✗
-             *   ⇒ 重试也把工具清单带上；它的调用/思考会被下面工具回合一起扫（见 `retryReport`）✓ */
-            ...(fcTools.length ? { tools: fcTools } : {}),
-            thinking: { type: 'disabled' },
-            report: retryReport,
-          })) {
-            full += delta;
-            buffer += delta;
+        for (let attempt = 2; attempt <= 5 && !retryOk; attempt++) {
+          const disableThink = attempt >= 5;
+          full = draftBefore.full;
+          buffer = draftBefore.buffer;
+          const retryReport = {};
+          try {
+            for await (const delta of streamChat(messages, controller.signal, {
+              maxTokens: solveMode ? solveMaxTokens() : 0,
+              ...(fcTools.length ? { tools: fcTools } : {}),
+              ...(disableThink ? { thinking: { type: 'disabled' } } : {}),
+              report: retryReport,
+            })) {
+              full += delta;
+              buffer += delta;
+            }
+            retryOk = !retryReport.truncated && buffer.trim().length > 0;
+            retryRep = retryReport; // ⚠️ 2026-11-20：交给下面的工具回合扫（重试里可能才调工具）
+            if (retryOk) {
+              log.info(
+                `${tag} 第 ${attempt} 次${disableThink ? '（已关思考）' : '（带思考）'}重试成功（正文 ${buffer.trim().length} 字）`,
+              );
+            } else {
+              log.warn(
+                `${tag} 第 ${attempt} 次${disableThink ? '（已关思考）' : '（带思考）'}重试**也**不行（${retryReport.truncated ?? '空回复'}）`,
+              );
+            }
+          } catch (e) {
+            log.warn(`${tag} 第 ${attempt} 次重试报错：${e.message}`);
           }
-          retryOk = !retryReport.truncated && buffer.trim().length > 0;
-          retryRep = retryReport; // ⚠️ 2026-11-20：交给下面的工具回合扫（重试里可能才调工具）
-          if (retryOk) {
-            log.info(`${tag} 关掉思考重试成功（正文 ${buffer.trim().length} 字）`);
-          } else {
-            log.warn(`${tag} 关掉思考重试**也**不行（${retryReport.truncated ?? '空回复'}）`);
-          }
-        } catch (e) {
-          log.warn(`${tag} 关掉思考重试报错：${e.message}`);
         }
         if (!retryOk) {
           full = draftBefore.full;
@@ -13334,35 +13337,24 @@ if (privateWork.isWorkChat(event)) return false;
         return;
       }
       if (!sentFirst) {
-        // ⚠️ 模型返回空（2026-09-12 真实踩过）：**先重试一次再说话**。
-        //
-        // 表现：群里出现「（模型没有返回内容，稍后再试试）」——
-        // 那是**内部错误信息甩给群友看**，很难看，而且对方会以为机器人坏了。
-        // 实测这是**偶发**的（推理模型的思考链偶尔吃光 token，或者网络抖一下），
-        // 重试一次基本就能出内容。
+        /* 第一次返回空/没写出正文 → 最多再试 4 次（第 2 次起依次尝试，第 5 次才关思考）。
+         * 之前第 2 次就关思考，关掉思考后容易把猜的东西当事实说漏；前几次必须仍带思考。 */
         let retried = false;
-        try {
-          let full2 = '';
-          // ⚠️⚠️ 2026-10-09 加（用户报「跑了一段时间剧情，token 花销数据变化了」）：
-          //    第一次没出内容、**绝大多数就是思考链把 max_tokens 吃光了** ——
-          //    今天的日志有 8 次 `输出被 max_tokens(8000) 截断了（其中思考链吃了 8000 token）`，
-          //    紧接着就是下面那句 `模型连续两次返回空内容` ⇒ 那次调用**钱照花、话没说出来**。
-          //    ⇒ 重试**必须把思考链关掉**：同一段上下文，它不需要再从头想一遍；
-          //      关掉之后 8000 token 全留给正文，这一类空回基本一次就补上 ✓
- // ⚠️ 只改**重试**这一路 —— 第一次仍然按2026-10-07 的要求带着思考链
-          //      （他当时原话「直接调回思考链」）⇒ 正常说话的行为一个字都不变。
-          for await (const delta of streamChat(messages, controller.signal, {
-            maxTokens: solveMode ? solveMaxTokens() : 0,
-            thinking: { type: 'disabled' },
-          })) full2 += delta;
-          const clean2 = cleanMarkdown(stripMarkers(full2).trim());
-          if (clean2) {
-            /* ⚠️⚠️ 2026-11-26 修（用户：「分条机制完全没起作用」）——
-             *   重试这条路原来是一句 `sendText` **整段一条发完**，
-             *   绕过了上面那套分条（`splitForSend`）⇒ 一旦第一次空、
-             *   走重试，回复就必定是"一大段挤在一条里" ✗
-             *   （实测：183 字一条发出，日志里没有 `[分条]` 那行）
-             *   ⇒ 这里改成同一套分条 + 条间停顿 ✓ */
+        let lastErr = '';
+        for (let attempt = 2; attempt <= 5 && !retried; attempt++) {
+          const disableThink = attempt >= 5;
+          try {
+            let full2 = '';
+            for await (const delta of streamChat(messages, controller.signal, {
+              maxTokens: solveMode ? solveMaxTokens() : 0,
+              ...(disableThink ? { thinking: { type: 'disabled' } } : {}),
+            })) full2 += delta;
+            const clean2 = cleanMarkdown(stripMarkers(full2).trim());
+            if (!clean2) {
+              log.warn(`[${who}] 第 ${attempt} 次生成仍为空（${disableThink ? '已关思考' : '带思考'}）`);
+              continue;
+            }
+            /* 重试回复也要走分条（原来一句 sendText 整段发完，绕过了 splitForSend） */
             let body2 = dropDashBreak(dropTrailingPeriods(stripChatUncommonPunct(clean2)));
             try {
               const _exR = extractInlineStickerCalls(body2);
@@ -13392,10 +13384,6 @@ if (privateWork.isWorkChat(event)) return false;
               }
               await this.sendText(event, pieces[k], { reply: false });
             }
-            /* ⚠️⚠️ 2026-12-17 修（用户：「**为什么这个表情实际没发出去**」）——
-             *   现场：11:25:43 她调「发送表情」⇒ `event._pendingFace` 排着队（等正文发完再发）；
-             *   可正文**第一次返回空**、走了这条重试路 —— 这里原来直接 sendText，**没把排队的表情补发** ✗
-             *   ⇒ 正文发完后按 sendChunk 同口径补发（只一张、发完清空）✓ */
             if (event?._pendingFace) {
               const _pfR = String(event._pendingFace);
               event._pendingFace = '';
@@ -13404,16 +13392,15 @@ if (privateWork.isWorkChat(event)) return false;
             retried = true;
             full = full2;
             sentFirst = true;
-            log.info(`[${who}] 第一次返回空，重试成功（${clean2.length} 字）`);
+            log.info(`[${who}] 第一次返回空，第 ${attempt} 次尝试成功（${clean2.length} 字${disableThink ? '，已关思考' : ''}）`);
+          } catch (e) {
+            lastErr = e.message;
+            log.debug(`空响应重试（第 ${attempt} 次）失败：${e.message}`);
           }
-        } catch (e) {
-          log.debug(`空响应重试失败：${e.message}`);
         }
         if (!retried) {
-          // 重试也空 → 说人话，别报内部错误
-          log.warn(`[${who}] 模型连续两次返回空内容`);
+          log.warn(`[${who}] 连续 5 次生成都没有内容（${lastErr || '空回复'}）`);
           await this.sendText(event, '咦，我这会儿有点卡壳，等下再问一次', { reply: false });
-          /* ⚠️ 2026-12-17：重试都空也要把排队的表情发掉（不然它永远卡在队列里 ✗） */
           if (event?._pendingFace) {
             const _pfF = String(event._pendingFace);
             event._pendingFace = '';
